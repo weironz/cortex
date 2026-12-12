@@ -368,7 +368,6 @@ abstract final class CortexTheme {
       useMaterial3: true,
       colorScheme: scheme,
       brightness: brightness,
-      fontFamily: 'NotoSansSC',
       fontFamilyFallback: _cjkFallback,
       // 紧凑档：Material 组件整体收 6px（vertical −1.5 × 4px）。
       // 水平只收一半 —— 行高是这档要省的，左右缩太狠会挤到文案
@@ -580,7 +579,7 @@ abstract final class CortexTheme {
           color: scheme.onSurfaceVariant,
         ),
       )
-      .apply(fontFamily: 'NotoSansSC', fontFamilyFallback: _cjkFallback);
+      .apply(fontFamilyFallback: _cjkFallback);
 
   /// Flutter's default `Roboto` has no CJK coverage; without an explicit
   /// fallback chain, Chinese renders as tofu on Windows in some locales and
