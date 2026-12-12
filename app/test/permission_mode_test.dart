@@ -36,6 +36,12 @@ void main() {
 
     test('线上取值与服务端的 snake_case 逐字对齐', () {
       expect(PermissionMode.ask.wire, 'ask');
+      expect(PermissionMode.plan.wire, 'plan');
+      expect(
+        PermissionMode.fromWire('plan'),
+        PermissionMode.plan,
+        reason: '只读规划档位必须能从持久化配置与线上取值还原',
+      );
       expect(
         PermissionMode.acceptEdits.wire,
         'accept_edits',
@@ -110,6 +116,18 @@ void main() {
       await tester.pump();
 
       await tester.tap(find.text('逐条确认'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('只读规划'));
+      await tester.pumpAndSettle();
+
+      expect(
+        container.read(permissionModeProvider),
+        PermissionMode.plan,
+        reason: '只读规划档位无需危险确认，选完应立即生效并写入 provider',
+      );
+      expect(find.byIcon(Icons.edit_off_outlined), findsOneWidget);
+
+      await tester.tap(find.text('只读规划'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('自动改文件'));
       await tester.pumpAndSettle();

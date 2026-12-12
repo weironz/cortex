@@ -2146,6 +2146,9 @@ class GateClosedApi implements CortexApi {
   }) => Stream.error(_closed);
 
   @override
+  Future<Set<String>?> runningSessions() async => null;
+
+  @override
   Stream<ChatEvent> attachChat(String sessionId) => Stream.error(_closed);
 
   @override

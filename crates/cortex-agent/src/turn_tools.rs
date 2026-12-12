@@ -3,7 +3,7 @@
 
 use crate::tools::{self, ToolCall, ToolResult};
 use crate::turn::{MAX_TOOL_OUTPUT_CHARS, Turn};
-use crate::turn_gate::{Approval, ConfirmRequest, ConfirmState, Gate, refusal};
+use crate::turn_gate::{Approval, ConfirmRequest, ConfirmState, Gate, plan_refusal, refusal};
 use crate::turn_host::ToolHost;
 use crate::turn_watch::RepeatWatch;
 
@@ -37,11 +37,7 @@ impl Turn {
             return ToolResult::err(format!(
                 "未知工具：{}。可用工具：{}",
                 call.name,
-                self.specs
-                    .iter()
-                    .map(|s| s.name.as_ref())
-                    .collect::<Vec<_>>()
-                    .join("、")
+                self.tool_names().join("、")
             ));
         };
 
@@ -175,6 +171,9 @@ impl Turn {
         // 整个 await 期间这一轮是挂起的 —— 这正是想要的：确认没回来之前，
         // 不该有任何副作用发生，也不该抢先去跑下一个工具
         let gate = match self.policy.decide(&spec.name, spec.risk) {
+            // 只读规划模式最高优先：任何非 Safe 工具或宿主提权都直接拒绝，不弹确认框。
+            Gate::Deny => Gate::Deny,
+            _ if self.policy.is_read_only() && host_execution => Gate::Deny,
             // 真实桌面输入不能继承“完全放行”的无确认语义。它和 shell 的
             // 进程沙箱是不同边界：一次点击可能落在付款、发送或权限窗口，
             // 即使命令执行已经全放行，也必须让用户看见这次动作批次。
@@ -201,11 +200,16 @@ impl Turn {
             Gate::Allow if outside.is_some() && !self.policy.bypasses_everything() => Gate::Ask,
             Gate::Allow => Gate::Allow,
         };
+        if gate == Gate::Deny {
+            tracing::info!(tool = %spec.name, "只读规划模式直接拒绝非只读工具调用");
+            return ToolResult::err(plan_refusal(&spec.name));
+        }
         // 模型的 tool_call id 可能在下一次响应中复用，不能作为操作身份。
         // 一次派发在询问前发号，确认与宿主执行共享它；恢复必须读取持久记录。
         let operation_id = cortex_core::Id::new();
         let approval = match gate {
             Gate::Allow => Approval::Allow,
+            Gate::Deny => Approval::Denied,
             // 本轮已经问过一次而没有人回答，不再问第二次。见 [`ConfirmState`]
             Gate::Ask if confirm.gave_up => {
                 tracing::info!(tool = %spec.name, "本轮此前已无人应答，直接拒绝，不再等待");
@@ -640,6 +644,7 @@ mod tests {
         let t = t.with_policy(ApprovalPolicy {
             confirm_at: Risk::Write,
             bypass: true,
+            read_only: false,
         });
         let outside = tempfile::tempdir().expect("临时目录应可建");
         let marker = outside.path().join("full.txt");
@@ -683,6 +688,7 @@ mod tests {
             .with_policy(ApprovalPolicy {
                 confirm_at: Risk::Write,
                 bypass: true,
+                read_only: false,
             });
         assert_eq!(
             t.exec_policy().access,
@@ -766,6 +772,7 @@ mod tests {
             .with_policy(ApprovalPolicy {
                 confirm_at: Risk::Write,
                 bypass: true,
+                read_only: false,
             });
         assert!(
             !cloud.dispatch_once(&call, &host).await.ok,
@@ -785,6 +792,7 @@ mod tests {
             .with_policy(ApprovalPolicy {
                 confirm_at: Risk::Write,
                 bypass: true,
+                read_only: false,
             });
         let call = ToolCall {
             name: "computer_act".into(),
@@ -868,6 +876,7 @@ mod tests {
             .with_policy(ApprovalPolicy {
                 confirm_at: Risk::Write,
                 bypass: true,
+                read_only: false,
             });
         let host = ComputerSpyHost {
             answer: Approval::Allow,
@@ -1201,6 +1210,7 @@ mod tests {
         let t = t.with_policy(ApprovalPolicy {
             confirm_at: Risk::Execute,
             bypass: false,
+            read_only: false,
         });
         let host = SpyHost::new(Approval::Denied);
         let r = t.dispatch_once(&write_call(), &host).await;
@@ -1376,6 +1386,7 @@ mod tests {
         let t = t.with_specs(vec![spec]).with_policy(ApprovalPolicy {
             confirm_at: Risk::Write,
             bypass: true,
+            read_only: false,
         });
         let r = t
             .dispatch_once(
@@ -1584,6 +1595,7 @@ mod tests {
         let t = t.with_policy(ApprovalPolicy {
             confirm_at: Risk::Write,
             bypass: true,
+            read_only: false,
         });
         let outside = tempfile::tempdir().unwrap();
         let target = outside.path().join("x.txt");
@@ -1610,6 +1622,63 @@ mod tests {
         );
         assert!(r.ok, "不问就该直接执行：{}", r.content);
         drop(dir);
+    }
+
+    /// 只读规划模式：工具目录隐藏写/执行工具；即使模型强行调用也直接拒绝且不弹窗；
+    /// 工作区内的只读工具照常放行，工作区外仍须确认。
+    #[tokio::test]
+    async fn plan_mode_hides_and_denies_writes_without_asking() {
+        let (dir, t) = turn();
+        let inside = dir.path().join("readme.txt");
+        std::fs::write(&inside, "hello").expect("写入测试文件");
+        let t = t.with_policy(ApprovalPolicy::read_only());
+
+        let names = t.tool_names();
+        assert!(
+            names.contains(&"read_file"),
+            "只读规划模式必须保留只读工具：{names:?}"
+        );
+        assert!(
+            !names.contains(&"write_file") && !names.contains(&"shell"),
+            "只读规划模式的工具目录不应暴露写入与命令执行工具：{names:?}"
+        );
+
+        let host = GrantHost::new(Approval::Allow);
+        let read_res = t
+            .dispatch_once(
+                &ToolCall {
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "readme.txt"}),
+                },
+                &host,
+            )
+            .await;
+        assert!(
+            read_res.ok,
+            "工作区内只读工具应直接放行：{}",
+            read_res.content
+        );
+        assert_eq!(host.asked(), 0, "工作区内只读工具不应触发确认");
+
+        let write_res = t
+            .dispatch_once(
+                &ToolCall {
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({"path": "out.txt", "content": "x"}),
+                },
+                &host,
+            )
+            .await;
+        assert!(
+            !write_res.ok && write_res.content.contains("只读规划"),
+            "Plan 模式下调用 write_file 必须返回只读拒绝说明：{}",
+            write_res.content
+        );
+        assert_eq!(host.asked(), 0, "Plan 模式拒绝写操作时不能弹出用户确认框");
+        assert!(
+            !dir.path().join("out.txt").exists(),
+            "Plan 模式下不得落盘任何文件"
+        );
     }
 }
 #[cfg(test)]

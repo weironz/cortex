@@ -357,8 +357,8 @@ impl Turn {
     #[must_use]
     pub fn with_specs(mut self, mut specs: Vec<ToolSpec>) -> Self {
         tools::configure_shell_access(&mut specs, self.sandbox.exec_policy().access, self.env);
-        self.tools = tools::to_llm_tools(&specs);
         self.specs = specs;
+        self.tools = self.build_llm_tools();
         self
     }
 
@@ -381,8 +381,24 @@ impl Turn {
         self.sandbox = self.sandbox.with_exec_policy(exec);
         self.policy = policy;
         tools::configure_shell_access(&mut self.specs, self.sandbox.exec_policy().access, self.env);
-        self.tools = tools::to_llm_tools(&self.specs);
+        self.tools = self.build_llm_tools();
         self
+    }
+
+    /// 构造发给模型的工具 schema：只读规划模式只暴露 `Risk::Safe` 工具，
+    /// 避免在工具目录里继续广告本轮必然被 `Gate::Deny` 拒绝的写/执行工具。
+    fn build_llm_tools(&self) -> Vec<Tool> {
+        if self.policy.is_read_only() {
+            let offered: Vec<ToolSpec> = self
+                .specs
+                .iter()
+                .filter(|s| s.risk == tools::Risk::Safe)
+                .cloned()
+                .collect();
+            tools::to_llm_tools(&offered)
+        } else {
+            tools::to_llm_tools(&self.specs)
+        }
     }
 
     /// 声明这一轮**有人在场**：本机没有 OS 沙箱时，靠用户当场批准放行执行。
@@ -427,12 +443,16 @@ impl Turn {
 
     /// 本轮会发给模型的工具名。
     ///
-    /// 存在的理由是**可观测**：工具目录现在随会话变（绑没绑工作区），
+    /// 存在的理由是**可观测**：工具目录现在随会话变（绑没绑工作区、是否处于只读规划模式），
     /// 而「模型说它读不了文件」既可能是目录里真没有，也可能是模型在偷懒。
     /// 没有这个接口，那两种情况在日志里长得一模一样。测试也靠它断言。
     #[must_use]
     pub fn tool_names(&self) -> Vec<&str> {
-        self.specs.iter().map(|s| s.name.as_ref()).collect()
+        self.specs
+            .iter()
+            .filter(|s| !self.policy.is_read_only() || s.risk == tools::Risk::Safe)
+            .map(|s| s.name.as_ref())
+            .collect()
     }
 
     /// 跑完一轮完整对话（可能内含多次工具调用）。

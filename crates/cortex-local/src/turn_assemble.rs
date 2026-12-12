@@ -26,18 +26,23 @@ pub(super) fn policy_for(
         PermissionMode::Ask => ApprovalPolicy {
             confirm_at: cortex_agent::Risk::Write,
             bypass: false,
+            read_only: false,
         },
+        PermissionMode::Plan => ApprovalPolicy::read_only(),
         PermissionMode::AcceptEdits => ApprovalPolicy {
             confirm_at: cortex_agent::Risk::Execute,
             bypass: false,
+            read_only: false,
         },
         PermissionMode::Bypass => ApprovalPolicy {
             confirm_at: cortex_agent::Risk::Write,
             bypass: true,
+            read_only: false,
         },
         PermissionMode::LegacyBypass => ApprovalPolicy {
             confirm_at: cortex_agent::Risk::Write,
             bypass: false,
+            read_only: false,
         },
     }
 }

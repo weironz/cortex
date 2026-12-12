@@ -28,6 +28,27 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// 不该让用户对着转圈等两分钟。
 const BLOB_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// [`Remote::llm_stream`] 等**首响应头**的默认上限（只包 `.send()`，绝不包流身子）。
+///
+/// 为什么不能设全请求超时、也不能完全不设：
+/// - 拿到响应头之后，模型「想」几分钟并借服务端 15s keep-alive 逐字吐流是常态，
+///   流身子不能设硬上限；
+/// - 但如果对端接了 TCP 连接却一个字节都不发（过载代理、中间盒黑洞、agentd 假死），
+///   `.send()` 不设界会让这一轮无限期挂死直到用户手动按停止。
+///
+/// 默认 120 秒：给「等到首 token 才吐头」的慢供应商/思考模型留足余量，
+/// 同时让黑洞对端在两分钟内确定性失败；可通过 `CORTEX_LLM_HEADER_TIMEOUT_SECS` 覆盖。
+const DEFAULT_LLM_HEADER_TIMEOUT: Duration = Duration::from_secs(120);
+const LLM_HEADER_TIMEOUT_ENV: &str = "CORTEX_LLM_HEADER_TIMEOUT_SECS";
+
+fn llm_header_timeout_from_env() -> Duration {
+    std::env::var(LLM_HEADER_TIMEOUT_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map_or(DEFAULT_LLM_HEADER_TIMEOUT, Duration::from_secs)
+}
+
 /// 启动路径上那两次探测的超时。
 ///
 /// `protocol_check` 与 `whoami` 都**只在启动时各调一次**，而且失败路径本来
@@ -146,6 +167,8 @@ pub struct Remote {
     /// 存在的理由见 [`Self::token_generation`]：有一条路在 401 之后要睡
     /// 十分钟，而新凭据往往几秒后就到了。
     token_generation: Arc<tokio::sync::watch::Sender<u64>>,
+    /// [`Self::llm_stream`] 等待首响应头的上限（只包 `.send()`，不限制流 body）。
+    llm_header_timeout: Duration,
 }
 
 impl std::fmt::Debug for Remote {
@@ -635,8 +658,8 @@ impl Remote {
             // 挂在那里，用户只能去按停止键。
             //
             // 30 秒：TCP 握手要 30 秒的网络已经没法用了，而它长到不会
-            // 误伤慢速移动网络下的 TLS 协商。**这只是那件事的一半** ——
-            // 「连上了但一个字节不回」还是没有界，见 roadmap 里那一节。
+            // 误伤慢速移动网络下的 TLS 协商。「连上了但一个字节不回」则由
+            // `llm_stream` 上的 `llm_header_timeout` 兜底。
             //
             // ⚠️ **这一行没有测试守着，写清楚免得被当成有覆盖。**
             // 要测就得有一个真的把 SYN 丢进黑洞的地址，而「哪个地址会
@@ -659,7 +682,14 @@ impl Remote {
             })),
             pinned_credential: None,
             token_generation: Arc::new(tokio::sync::watch::channel(0).0),
+            llm_header_timeout: llm_header_timeout_from_env(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_llm_header_timeout(mut self, timeout: Duration) -> Self {
+        self.llm_header_timeout = timeout;
+        self
     }
 
     #[must_use]
@@ -1650,14 +1680,23 @@ impl Remote {
     /// 起一次 LLM 代理调用，返回**原始字节流**。SSE 的解析在
     /// [`crate::provider`] 里做 —— 那边才知道要还原成什么类型。
     pub async fn llm_stream(&self, req: &LlmStreamRequest) -> Result<reqwest::Response> {
-        // 刻意不设超时：模型「想」几分钟是常态，而服务端每 15 秒发一次
-        // keep-alive，真断了连接自己会报错。设一个「够长」的超时，
-        // 等于给最慢的那次合法推理挖一个偶发失败
-        let resp = self
+        // 只给第一段「拿到响应头」设界，绝不碰拿到头之后的流身子：
+        // - 没收到响应头前，接了 TCP 却沉默的黑洞对端不能把轮次无限挂死；
+        // - 收到响应头后，模型「想」几分钟是常态，靠服务端 15s keep-alive 保活，
+        //   不设整条流的硬超时。
+        let timeout = self.llm_header_timeout;
+        let fut = self
             .auth(self.http.post(self.url("/llm/stream")))
             .json(req)
-            .send()
+            .send();
+        let resp = tokio::time::timeout(timeout, fut)
             .await
+            .map_err(|_| {
+                CortexError::Unavailable(format!(
+                    "等待 LLM 响应头超时（超过 {} 秒对端未开始应答）",
+                    timeout.as_secs().max(1)
+                ))
+            })?
             .map_err(map_transport)?;
         self.check_response(resp).await
     }
@@ -1919,6 +1958,52 @@ impl Remote {
             .send()
             .await
             .is_ok_and(|r| r.status().is_success())
+    }
+
+    /// 向远端拉取当前账号名下跨设备正在跑的轮次列表（`GET /runs`）。
+    ///
+    /// 尽最大努力、短超时、绝不报错打断本地 `/runs`：离线、老版本远端（404）
+    /// 或未配置远端时返回空列表。
+    pub(crate) async fn list_runs_with(
+        &self,
+        credential: &CredentialSnapshot,
+    ) -> Vec<crate::runs::RunSummary> {
+        if self.base.is_empty() {
+            return Vec::new();
+        }
+        let Some(token) = credential.bearer_token() else {
+            return Vec::new();
+        };
+        #[derive(serde::Deserialize)]
+        struct RunsPayload {
+            #[serde(default)]
+            runs: Vec<crate::runs::RunSummary>,
+        }
+        let resp = match self
+            .http
+            .get(self.url("/runs"))
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                tracing::debug!(status = %r.status(), "远端 /runs 返回非 2xx，仅使用本机列表");
+                return Vec::new();
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "远端 /runs 请求失败，仅使用本机列表");
+                return Vec::new();
+            }
+        };
+        match resp.json::<RunsPayload>().await {
+            Ok(payload) => payload.runs,
+            Err(e) => {
+                tracing::debug!(error = %e, "远端 /runs 解析失败，仅使用本机列表");
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -2972,5 +3057,94 @@ mod tests {
                 "{e:?} 不该被判成可重试 —— 重试它只会一直失败下去"
             );
         }
+    }
+
+    fn minimal_llm_req() -> LlmStreamRequest {
+        LlmStreamRequest {
+            tier: cortex_proto::llm::ModelTier::Main,
+            model: cortex_proto::model_choice::ModelChoice::Deployment,
+            source: None,
+            system: "sys".into(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn llm_stream_times_out_when_peer_never_sends_response_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定本机测试端口");
+        let addr = listener.local_addr().expect("读取监听地址");
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.expect("接住黑洞连接");
+            // 故意保持连接存活但不写任何字节，模拟黑洞/卡死对端。
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let remote = Remote::new(format!("http://{addr}"), None)
+            .expect("构造 Remote")
+            .with_llm_header_timeout(Duration::from_millis(120));
+        let started = std::time::Instant::now();
+        let err = remote
+            .llm_stream(&minimal_llm_req())
+            .await
+            .expect_err("接了连接却永远不发响应头必须触发超时");
+        assert!(
+            matches!(err, CortexError::Unavailable(_)),
+            "响应头超时应归为 Unavailable，实际 {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "黑洞对端应在响应头超时预算内尽快失败，实际耗时 {:?}",
+            started.elapsed()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn llm_stream_does_not_timeout_body_stream_after_headers_arrive() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定本机测试端口");
+        let addr = listener.local_addr().expect("读取监听地址");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("接住慢流连接");
+            let mut buf = [0_u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let body = "data: slow-token\n\n";
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket
+                .write_all(headers.as_bytes())
+                .await
+                .expect("立即返回响应头");
+            socket.flush().await.expect("刷新响应头");
+            // 刻意等待超过 llm_header_timeout 再吐正文，验证响应头超时绝不切断长流。
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            socket
+                .write_all(body.as_bytes())
+                .await
+                .expect("写入慢流正文");
+            socket.flush().await.expect("刷新正文");
+        });
+
+        let remote = Remote::new(format!("http://{addr}"), None)
+            .expect("构造 Remote")
+            .with_llm_header_timeout(Duration::from_millis(120));
+        let resp = remote
+            .llm_stream(&minimal_llm_req())
+            .await
+            .expect("及时收到响应头后 llm_stream 必须成功返回");
+        let text = resp
+            .text()
+            .await
+            .expect("收到响应头后的慢速流身子绝不能被首包超时切断");
+        assert_eq!(text, "data: slow-token\n\n", "慢速流正文必须完整读完");
+        server.abort();
     }
 }

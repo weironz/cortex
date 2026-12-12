@@ -1,19 +1,33 @@
-# 云端沙箱运行时升级：Docker + gVisor 与 Cloud Hypervisor 两阶段方案
+# 云端沙箱运行时升级：选型重评与 Docker + gVisor 定案
 
-日期：2026-10-23。性质：运行时选型与实施计划，尚未修改生产配置或实现后端。
+日期：2026-10-23（初稿）；**2026-12-13 重评定案**。性质：架构选型与实施规格文档，尚未修改生产配置或实现后端。
 
-## 结论
+## 2026-12-13 重评结论（选定单一方向）
 
-建议保留 `cortex-local` 作为桌面与云端唯一的 agent loop，只替换
-`SandboxRunner` 后面的隔离底座：
+**最终定案：唯一采用 `Docker + gVisor (runsc)` 路线，明确否决/冻结 Cloud Hypervisor VM 路线。**
 
-- 一期先在独立 Linux 宿主验证 **Docker + gVisor（runsc）**，通过特性开关
-  接入，默认仍使用现有 runc 行为。
-- 二期只有在明确的 VM 级租户隔离、暂停恢复或独立内核需求成立后，才实现
-  **Cloud Hypervisor VM runner**。
-- 两期都保持工作区作用域、HTTP/SSE、确认回路、委托凭据和工具语义不变。
-- gVisor 不自动解决 Docker socket、网络 allowlist 和凭据边界；VM runner 也
-  不能承诺通用 exactly-once。
+### 为什么重新评估后只保留一条路
+
+对照 Cortex 真实生产约束（单机自托管 2 核 3.5 GB 云 ECS，与多套服务混跑、**不提供嵌套虚拟化 `/dev/kvm`**、工作区基于 Docker 卷、网络出口走 `cortex-egress-proxy` + Docker `internal` 网段）把三条候选再拉平比一遍：
+
+| 候选 | 内核隔离边界 | 是否需要 `/dev/kvm` | 复用现有 `DockerRunner` / 卷 / `egress-proxy` | 单机小规格 ECS 可行性 | 结论 |
+|---|---|---|---|---|---|
+| `Docker + runc`（现状） | 共享宿主内核（cap_drop + seccomp + internal net） | 不需要 | 100% 现状 | 极高（基线） | 保留为默认回退与开发基线 |
+| **`Docker + gVisor (runsc)`** | **用户态 Sentry 拦截 syscall，缩窄宿主内核攻击面** | **不需要（可用 `systrap` 平台）** | **100% 复用现有镜像、卷、快照、代理与控制面** | **高（按特性开关灰度，零架构分叉）** | **✓ 唯一目标升级方向** |
+| `Cloud Hypervisor / Firecracker VM` | 独立 guest kernel（硬件虚拟化强隔离） | **硬依赖 KVM（裸金属或支持嵌套虚拟化云主机）** | 0%（需重写网络、virtio-fs 存储、guest agent、OOM 归因、镜像/内核分发） | **不可行**（当前生产 ECS 无 KVM，维护成本与单机自托管定位严重不匹配） | **✗ 否决/冻结** |
+
+**核心取舍说明**：
+1. 此前「一期 gVisor + 二期 Cloud Hypervisor」把两条量级完全不同的路线捆在一起，给读文档的人留了一个「以后还要重写一整套 VM runner」的幽灵待办。
+2. `gVisor` 的 `systrap` 平台在无 KVM 的普通 Linux 云主机上即可直接跑起来，且不引入第二套镜像格式、第二套网络模型、第二套 `cortex-local` 编排协议；改造成本集中在 `DockerRunner` 的 `runtime` 字段、缓存键维度和启动探测，几十行到两百行代码即可闭环。
+3. 只有当 Cortex 未来真的演化为**多租户公有云 SaaS** 并迁移到**裸金属 / KVM 宿主集群**时，才需要另开新提案重新立项 VM 方案——本仓库当前路线图不再为 Cloud Hypervisor 预留抽象或排期。
+
+## 实施方案（Docker + gVisor）
+
+保留 `cortex-local` 作为桌面与云端唯一的 agent loop，只把 `DockerRunner` 创建执行容器时的 OCI runtime 通过特性开关切到 `runsc`：
+
+- 通过显式部署变量接入（默认空 = 保持 `runc`），不修改宿主 Docker daemon 的 `default-runtime`。
+- `runsc` 仅用于执行容器；`setup / commit` 路径独立配置（`CORTEX_SANDBOX_SETUP_RUNTIME`），避免构建期 syscall 差异拖慢或阻塞提交。
+- gVisor 不自动解决 Docker socket、网络 allowlist 和凭据边界，现有 `cortex-egress-proxy` 与短生命周期委托令牌契约全部保持不变。
 
 相关调研证据见
 [cloud-sandbox-agent-research-2026-10-23.md](cloud-sandbox-agent-research-2026-10-23.md)。
@@ -97,68 +111,24 @@
 - 回滚只切回 runc，不改数据库 schema 和工作区格式。
 - 回滚后应保留原 committed image；不同 runtime 的缓存必须可独立清理。
 
-## 二期：Cloud Hypervisor VM runner
+## 否决项：Cloud Hypervisor VM runner（2026-12-13 归档不做）
 
-### 启动条件
+此前方案预留的「二期 Cloud Hypervisor VM runner」在本轮重评中明确**否决并从排期移除**：
 
-只有出现以下至少一种需求时才进入二期：
-
-- 需要 VM 级内核隔离，而 gVisor 兼容性或安全边界不足；
-- 需要暂停、快照或恢复完整 VM 现场；
-- 需要让不同类型工作负载使用独立 guest kernel；
-- 需要把执行宿主的管理面和租户负载进一步分开。
-
-### PoC 边界
-
-- 在独立 KVM 宿主验证，不改生产节点。
-- 固定 guest kernel、rootfs、Cloud Hypervisor、virtiofsd 等组件版本和 digest。
-- 工作区通过受控 virtio-fs 暴露，只映射 owner/project 对应目录。
-- guest 不挂载宿主根目录和 Docker socket。
-- 先证明启动、握手、停止、异常退出与工作区读写，再讨论暂停恢复。
-
-### Runner 契约
-
-`CloudHypervisorRunner` 或等价适配器至少实现与 DockerRunner 对等的语义：
-
-- `ensure` / `stop` / `status`：VM 与 guest agent 生命周期。
-- `import` / `export` / `list` / `read` / `write`：由宿主侧集中处理归档和路径校验。
-- `callback_visible`：从 guest 的真实网络位置判断回调是否可达。
-- `watch_oom`：区分 guest 内进程被杀、guest 崩溃和宿主 OOM。
-- `workspace_bytes`：宿主侧可解释的统计口径。
-- `export_workspace` / `import_workspace`：与现有 tar 快照兼容。
-- `spec_with_image`：kernel/rootfs 构建、digest、缓存和版本一致性。
-- 复用判定加入 VM 镜像、kernel、网络与 runtime 维度。
-
-### 网络与凭据
-
-- VM 不沿用 Docker `internal` bridge 的现成语义，需要单独设计虚拟网络。
-- guest 出网仍经过受信 egress 路径；metadata、私网和控制面地址按显式策略处理。
-- cortex-agentd 与 guest 之间使用独立认证通道，不暴露任意宿主端口。
-- 模型密钥继续留在可信代理侧；guest 只拿到短生命周期委托令牌。
-- VM 暂停或快照前必须明确令牌是否继续有效，以及恢复后如何轮换。
-
-### 二期验收
-
-- 同一会话在 Docker runsc 与 VM runner 下的 HTTP/SSE、工具、checkpoint、
-  错误码和终态一致。
-- VM 崩溃、guest OOM、宿主机 OOM 和强制删除可以区分。
-- 工作区文件无法跨 scope；guest 不能读取其他 VM、宿主根目录或 Docker socket。
-- 暂停/恢复后网络、令牌、文件和事件序号都能被验证；无法证明的副作用标成未知。
-- 回滚到 Docker runsc 后，工作区与会话记录无损。
-- 启动失败原因、资源用量和清理结果都有独立可观察字段。
+- **硬件前提不成立**：当前单机自托管 ECS 无 `/dev/kvm`，强上 VM 等于先换硬件形态（裸金属/嵌套虚拟化集群）。
+- **双轨运维成本过高**：VM 无法复用 Docker `internal` bridge 与现有卷/快照体系，需要另建 virtio-fs 存储、虚拟网络、guest kernel/rootfs 分发与 guest agent 通道，明显超出单机自托管产品的复杂度预算。
+- **重开条件**：仅当未来真的转向多租户公有云 SaaS 且具备 KVM 裸金属节点池时，再单独开新 RFC 评估，不在当前 `DockerRunner` 上预留 VM 抽象层。
 
 ## 暂不承诺
 
 - 不承诺跨任意后端的 exactly-once 工具执行。
-- 不承诺 VM 暂停自动等于任务可恢复。
 - 不把 gVisor 当成网络、凭据和 Docker 管理权限问题的替代品。
-- 不在共享生产节点上直接安装或切换新 runtime。
-- 不因引入新 runner 再复制一套 agent loop。
+- 不在共享生产节点上直接安装或切换新 runtime（先在独立 Linux 宿主走完验收矩阵）。
+- 不因引入新 runtime 再复制一套 agent loop。
 
-## 执行顺序
+## 执行顺序（Docker + gVisor）
 
-1. 固化宿主前置、配置变量和 runtime 诊断。
-2. 实现 DockerRunner runtime 字段、缓存键和 setup/commit 路径。
-3. 在隔离宿主完成一期兼容性、安全与回滚矩阵。
-4. 灰度启用 runsc，并记录冷/热启动、资源、失败与回滚数据。
-5. 只有明确触发条件成立时，再启动 Cloud Hypervisor 独立 PoC。
+1. 固化宿主前置（`runsc` / `runsc-commit` 安装、版本固定与 `systrap` 平台验证）、配置变量和启动期 runtime 探测诊断。
+2. 实现 `DockerRunner` 的 `runtime` 字段、`spec_hash` / 镜像缓存键维度及 `setup/commit` 独立 runtime 路径。
+3. 在独立 Linux 宿主完成兼容性、安全边界（公网/私网/metadata/跨 scope）与回滚到 `runc` 验收矩阵。
+4. 通过特性开关灰度启用 `runsc`，记录冷/热启动、内存占用、失败率与回滚数据后再决定是否默认开启。

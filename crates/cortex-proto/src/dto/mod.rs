@@ -338,6 +338,10 @@ mod permission_mode_tests {
             PermissionMode::from_str(" ask ").unwrap(),
             PermissionMode::Ask
         );
+        assert_eq!(
+            PermissionMode::from_str("plan").unwrap(),
+            PermissionMode::Plan
+        );
     }
 
     /// `as_str` 与 serde 的 snake_case 必须是**同一批字面量**。
@@ -348,6 +352,7 @@ mod permission_mode_tests {
     fn the_wire_format_and_the_cli_spelling_are_the_same_words() {
         for m in [
             PermissionMode::Ask,
+            PermissionMode::Plan,
             PermissionMode::AcceptEdits,
             PermissionMode::Bypass,
         ] {

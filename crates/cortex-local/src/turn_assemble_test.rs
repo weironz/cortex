@@ -599,6 +599,26 @@ fn each_mode_translates_to_exactly_one_policy() {
     let ask = policy_for(PermissionMode::Ask, local);
     assert_eq!(ask.confirm_at, Risk::Write);
     assert!(!ask.bypass, "默认档必须什么都问");
+    assert!(!ask.read_only, "默认档不是只读模式");
+
+    let plan = policy_for(PermissionMode::Plan, local);
+    assert!(plan.read_only, "只读规划档必须开启 read_only");
+    assert!(!plan.bypass, "只读规划档不得开启 bypass");
+    assert_eq!(
+        plan.decide("read_file", Risk::Safe),
+        cortex_agent::Gate::Allow,
+        "只读规划档必须放行只读工具"
+    );
+    assert_eq!(
+        plan.decide("write_file", Risk::Write),
+        cortex_agent::Gate::Deny,
+        "只读规划档必须直接拒绝写文件"
+    );
+    assert_eq!(
+        plan.decide("shell", Risk::Execute),
+        cortex_agent::Gate::Deny,
+        "只读规划档必须直接拒绝命令执行"
+    );
 
     let edits = policy_for(PermissionMode::AcceptEdits, local);
     assert_eq!(edits.confirm_at, Risk::Execute, "写文件不问，执行才问");

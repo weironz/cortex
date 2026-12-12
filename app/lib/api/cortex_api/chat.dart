@@ -93,6 +93,12 @@ mixin CortexApiChat {
     ImagePrefs? imagePrefs,
   });
 
+  /// `GET /runs` —— 跨设备正在运行的会话 id 集合。
+  ///
+  /// 返回 `null` 表示当前后端不支持（404 / 老版本 / 测试替身）或本次查询失败，
+  /// 调用方保留本地 `unfinished` 记账即可；返回非空集合（含空集）表示权威快照。
+  Future<Set<String>?> runningSessions() async => null;
+
   /// `GET /runs/{session_id}` → SSE —— 挂上一个**已经在跑**的轮次。
   ///
   /// # 这条路存在的理由

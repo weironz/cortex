@@ -766,43 +766,50 @@ impl Engine {
             },
             crate::routes::computer_catalog_write_readiness(local_computer),
         );
+        let policy = policy_for_request(req.permission_mode, self.exec_env);
+        let is_plan = policy.is_read_only();
         // 结构化浏览器不依赖 Cua sidecar，也不要求模型能看图；它仍需用户
         // 显式开启 computer_use、运行在本机，并由管理员配置非空站点 allowlist。
-        let browser_ready = req.computer_use
+        let browser_ready = !is_plan
+            && req.computer_use
             && self.exec_env == cortex_agent::ExecEnvironment::LocalMachine
             && crate::computer_browser::runtime_ready();
         let caps = Caps {
             computer_write_readiness: Some(computer_write_readiness),
             perception_mode,
-            can_draw,
+            // 只读规划模式只开放 Risk::Safe 工具，系统提示词与能力开关同步收口（CLAUDE.md 约束 2）。
+            can_draw: !is_plan && can_draw,
             has_skills,
-            can_use_computer: computer_access_allowed(
-                req.computer_use,
-                cua_runtime_ready && crate::computer_cua::actions_enabled(),
-                self.exec_env,
-            ),
-            can_observe_computer: computer_access_allowed(
-                req.computer_use,
-                cua_runtime_ready && crate::computer_cua::configured(),
-                self.exec_env,
-            ),
+            can_use_computer: !is_plan
+                && computer_access_allowed(
+                    req.computer_use,
+                    cua_runtime_ready && crate::computer_cua::actions_enabled(),
+                    self.exec_env,
+                ),
+            can_observe_computer: !is_plan
+                && computer_access_allowed(
+                    req.computer_use,
+                    cua_runtime_ready && crate::computer_cua::configured(),
+                    self.exec_env,
+                ),
             can_use_browser: browser_ready,
-            can_open_application: crate::app_launcher::supported()
+            can_open_application: !is_plan
+                && crate::app_launcher::supported()
                 && self.exec_env == cortex_agent::ExecEnvironment::LocalMachine,
             // 与生图同一个判据（有没有可打的服务端）—— 复用而不是各写一遍：
             // 各写各的话，判错的症状是模型调一个必然失败的工具
             can_use_library: can_draw,
-            can_search: can_draw,
+            can_search: !is_plan && can_draw,
             // 起命令要有工作目录 —— 与 `Caps::can_background` 上那段
-            can_background: bound.is_some(),
-            can_spawn: bound.is_some(),
+            can_background: !is_plan && bound.is_some(),
+            can_spawn: !is_plan && bound.is_some(),
             // 问的是「连着的那些 server 里真的有 resource 吗」，不是
             // 「连着 server 吗」—— 绝大多数 server 只提供工具
             has_mcp_resources: self.mcp.has_resources().await,
             // 交付要**两样都有**：工作区（才有文件可交）与服务端（才传得上去）。
             // `can_draw` 在这里当的是「够不够得着服务端」，与 can_search /
             // can_use_library 复用同一个判据 —— 各写一遍的话总有一处会漏
-            can_deliver: bound.is_some() && can_draw,
+            can_deliver: !is_plan && bound.is_some() && can_draw,
         };
         // 这个智能体关掉了哪些工具。**与提示词同源**：换的人设与关掉的
         // 工具来自同一个 brief，各取各的话会出现「人设是大厨、工具却是
@@ -819,7 +826,7 @@ impl Engine {
         let subagent_turn = bound.as_deref().and_then(|ws| {
             turn_for_env(self.exec_env, ws).ok().map(|t| {
                 t.with_specs(cortex_agent::tools::readonly_specs())
-                    .with_policy(policy_for_request(req.permission_mode, self.exec_env))
+                    .with_policy(policy)
                     // 轮数比主 agent 少：子 agent 的活儿是「查一件事」，
                     // 给它八轮等于允许它自己也陷进一个循环
                     .with_max_rounds(4)
@@ -841,12 +848,12 @@ impl Engine {
                 tracing::warn!(workspace = ws, error = %e, "工作区已不可用，本轮降级为纯聊天");
             })
             .ok()
-            .map(|turn| turn.with_policy(policy_for_request(req.permission_mode, self.exec_env)))
+            .map(|turn| turn.with_policy(policy))
         });
         // 没绑工作区那条也要现搭：外来工具是**运行时可变**的（设置页能增删），
         // 而 `Engine.chat_turn` 是启动时那一份，装不下之后加的 server
-        let chat_turn = chat_turn_for(self.max_rounds, &external, caps, disabled)
-            .with_policy(policy_for_request(req.permission_mode, self.exec_env));
+        let chat_turn =
+            chat_turn_for(self.max_rounds, &external, caps, disabled).with_policy(policy);
         // 这一轮模型手上到底有什么。**排查「它说它不会」时的第一现场** ——
         // 那句话有两种成因（工具真的没摆出来 / 摆了但模型没用），
         // 而没有这一行的话，两者在日志里长得一模一样
@@ -873,7 +880,10 @@ impl Engine {
             &catalog,
             caps,
         );
-        if turn.exec_policy().access == cortex_agent::sandbox::ProcessAccess::FullAccess {
+        if is_plan {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(cortex_agent::prompt::plan_mode_note());
+        } else if turn.exec_policy().access == cortex_agent::sandbox::ProcessAccess::FullAccess {
             system_prompt.push_str("\n\n用户已选择本机完整访问：shell 在宿主按当前用户权限执行，不受 Cortex 进程沙箱和工作区路径围栏限制，不再弹确认；这不是管理员提权。不要把宿主报错未经验证地归因于沙箱。");
         } else if self.exec_env == cortex_agent::ExecEnvironment::LocalMachine
             && turn.tool_names().contains(&"shell")

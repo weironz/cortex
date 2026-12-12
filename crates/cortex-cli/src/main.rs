@@ -139,7 +139,7 @@ enum Command {
         #[arg(long, conflicts_with = "permission_mode")]
         deny_all: bool,
 
-        /// 权限档：`ask`（默认，逐条问）或 `accept-edits`（写不问，执行仍问）。
+        /// 权限档：`ask`（默认，逐条问）、`plan`（只读规划，禁止写入与执行）或 `accept-edits`（写不问，执行仍问）。
         ///
         /// # 为什么这里收不到 `bypass`
         ///

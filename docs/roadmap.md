@@ -16,14 +16,19 @@
 
 ## 还剩什么 —— 一眼看完
 
-> 2026-12-13 已落地两项 Windows Computer Use 代码硬化（`95df4ba`）：① 宿主侧 Cua
-> 静默边界安全换代（`QuietRotationGate` 核对输入空闲与无 Unknown 隔离、在途 RPC 屏障、
-> `FRAME_GENERATION` 作废旧 frame/ref、原 Job 排空证明并释放句柄/清理 `RUNTIMES`、
-> 推进 generation）；② 确认预览（8192 字符上限）与派发侧实测 `frame_id`/`actions`
-> 强绑定并直通审计 `trace_preview_hash`（勾选 [06-production-gates.md](computer-use/06-production-gates.md)
-> 对应项）。`cortex-local` 700 项单测、全仓 `clippy -D warnings` 与 `check-unwrap.py`
-> 通过；未在真机重跑 4 小时 soak，代码签名、第二主机与真人审批等外部验收门仍保留未验收。
-> 同日已移除仓库及生产节点的备份服务（`cortex-backup` 与 PG WAL 归档，见 `40c770f`）。
+> 2026-12-13 已完成一批工程硬化、能力补齐与路线图清理：
+> - **Windows Computer Use 代码硬化**（`95df4ba`）：① 宿主侧 Cua 静默边界安全换代
+>   （`QuietRotationGate`、`FRAME_GENERATION`、原 Job 排空与句柄回收）；② 确认预览
+>   （8192 字符上限）与派发侧实测 `frame_id`/`actions` 强绑定并直通审计
+>   `trace_preview_hash`（勾选 [06-production-gates.md](computer-use/06-production-gates.md)
+>   对应项）。外部验收门（4 小时 soak、代码签名、第二主机与真人审批）仍保留未验收。
+> - **备份系统下线**（`40c770f`）：移除仓库及生产节点 `cortex-backup` 与 PG WAL 归档，同步清理安装/运维/发布文档残留文字。
+> - **`Remote::llm_stream` 首响应头超时**：给 `.send()` 增加默认 120s 上限（`CORTEX_LLM_HEADER_TIMEOUT_SECS`），拿到头后不限制 SSE 流本体，补齐本地 TCP 确定性单测。
+> - **上游依赖替换**：`sqlx` 升至 `0.9.1`、`libsqlite3-sys` 升至 `0.40.0`（SQLite 3.54.1），完整通过 Windows SHM 恢复回归，删除约 10.5 MB 的 `third_party/libsqlite3-sys/` vendored 补丁目录。
+> - **云端沙箱运行时升级重评定案**：明确选定 **Docker + gVisor（`runsc`，`systrap`）** 为唯一升级目标方向，否决归档 Cloud Hypervisor 路线（见 [cloud-sandbox-runtime-selection-2026-10-23.md](cloud-sandbox-runtime-selection-2026-10-23.md)）。
+> - **Plan 只读规划模式**：新增 `PermissionMode::Plan`（`plan`），`ApprovalPolicy::read_only()` + `Gate::Deny` + 工具目录自动裁减至 `Risk::Safe` + 系统提示词同步约束，打通 Rust / CLI / Flutter UI。
+> - **跨设备「运行中会话」列表**：`cortex-agentd` 新增 `GET /runs`（并发扇出该账号活跃云端容器与反向隧道机器，`?local_only=1` 防递归），`cortex-local` 桌面端合并远端运行列表，Flutter `loadSessions` 自动同步至 `ChatState.unfinished`。
+> - **需求清理与归档**：正式删除「重新接通长期记忆（Cormex）」需求，并将 **LSP 代码导航**、**ASR 语音**、**移动端** 归档至 [roadmap-done.md](roadmap-done.md#决定不做--不排期--归档-2026-08-25) 明确不做清单。
 >
 > 2026-11-10 Computer Use 本次收尾按用户要求继续本机常规 CI/短冒烟，
 > 不再安排长测，第二台 Windows 验收暂缓。两项保留未验收，不作为本次本机工作的阻塞。
@@ -197,7 +202,7 @@ M0–M8、N1–N3、R1–R11 全部完成，**并且在 2026-08 拆成了两个�
 | `cortex login` / `logout` | CLI 不再只能是 1 号用户 |
 | `cortex-agentd --create-user` + `.env` 建号 | 此前默认配置下**建不出第一个账号** |
 | `cortex-local --self-check` | 验「agent 真跑命令时能不能出网」，走 agent 那条路 |
-| `--permission-mode` | CLI 收 ask / accept-edits（bypass 显式拒绝） |
+| `--permission-mode` | CLI 收 ask / plan / accept-edits（bypass 显式拒绝） |
 | 终端 ANSI 渲染 | 富文本四件套最后一件 |
 | 会话/项目同步 | 服务端一直在发，客户端那一行没认 |
 
@@ -251,8 +256,8 @@ M0–M8、N1–N3、R1–R11 全部完成，**并且在 2026-08 拆成了两个�
 |---|---|---|---|
 | **1. Windows 沙箱** | codex `windows-sandbox-rs`：独立本地用户 + 受限令牌 + ACL + WFP 网络过滤 + 独立桌面，一次性管理员配置 | **阶段 1 已于 2026-08-28 落地**：文件与网络两条边界都成立了 | 比预计小得多：**AppContainer 不要管理员**，后端约 500 行。剩下的是桌面隔离，以及那个要人拍板的 `git`（见上面「Windows 沙箱」一节）|
 | ~~**2. MCP 配置路径可注入**~~ | `CORTEX_MCP_CONFIG` | **做完了** —— 环境变量在 `cortex_mcp::config_path`，确定性的故障注入在 `local_agent_test.dart` 的「一台装死的 MCP server 不挡启动」（一个接了连接就一个字节都不回的监听器扮演那台 server）| 已归档 |
-| **3. plan 模式** | `dsh` plan：先探索与设计，再动手 | Cortex 有 `todo_write`（列清单）但没有「这一轮只许读不许写」的档位。它与已有的权限档是同一个位置，接得上 | 中 |
-| **4. LSP 代码导航** | `dsh` lsp：跳定义、找引用 | 今天靠 `grep`/`glob` 猜符号。大仓库上这是准确率差别，不是省事差别 | 中大（要管 language server 的生命周期，形状与 MCP 那套一样） |
+| ~~**3. plan 模式**~~ | `dsh` plan：先探索与设计，再动手 | **2026-12-13 做完了** —— 新增 `PermissionMode::Plan`（`plan`），`ApprovalPolicy::read_only()` + `Gate::Deny` + 工具目录只开放 `Risk::Safe` + 系统提示词同步说明，Rust / CLI / Flutter 全链路落地 | 已归档 |
+| ~~**4. LSP 代码导航**~~ | `dsh` lsp：跳定义、找引用 | **2026-12-13 归档不做** —— 不在 agent 本体维护多语言 language server 生命周期；重度大仓代码导航按需直接挂外部 LSP MCP server 即可 | 已归档 |
 
 ⚠️ **这张表里原先还有第 5 条「git worktree 隔离」，写着「子 agent 并行改
 同一个仓库时会互相踩」—— 一查就没了：子 agent 是 `readonly_specs()`，
@@ -533,37 +538,19 @@ dev server —— 那比泄漏更糟。要做的话得先有「会话关闭」�
 
 严重性不高（要很多会话 × 用过 `background_run` 才够得着），但它是真的。
 
-### 还有一处同族的，**没有当场修**（2026-08-28）
+### ~~还有一处同族的，没有当场修~~ —— **2026-12-13 已修复**
 
-今晚修的两条（MCP 调用超时、MCP 不挡启动）是同一个形状：
-**第三方代码坐在关键路径上，而它的耗时与调用方的耐心没有任何关系。**
-顺着这个形状把剩下的路径都核了一遍：
+2026-08-28 排查出的最后一处无界等待（`Remote::llm_stream` 的 `.send()`）已于 **2026-12-13** 修复：
 
 | 路径 | 有没有界 |
 |---|---|
 | MCP 连接 | ✅ 60 秒（`CORTEX_MCP_TIMEOUT_SECS`） |
-| MCP 工具调用 | ✅ 120 秒（今晚补的） |
+| MCP 工具调用 | ✅ 120 秒 |
 | hooks（用户自己写的命令） | ✅ 10 秒 |
 | `shell` | ✅ 模型逐次给 `timeout_ms` |
-| **`llm_stream` 的 `.send()`** | ❌ **一点都没有** |
+| **`llm_stream` 的 `.send()`** | ✅ **120 秒**（`CORTEX_LLM_HEADER_TIMEOUT_SECS` 可调；只包首响应头，不限 SSE 流本体） |
 
-`Remote::llm_stream` 刻意不设超时，注释写着「模型『想』几分钟是常态」——
-那句话是对的，但它把两件事合成了一件：
-
-1. **拿到响应头**（对端开始应答）—— 这一段该有界
-2. **读那条流**（模型逐字吐）—— 这一段不该有界
-
-今天两件都没有界。于是一个「接了 TCP 连接然后一个字节都不发」的对端
-（供应商过载、中间盒黑洞、agentd 自己卡住）能让那一轮**无限期**挂着。
-
-**为什么没有当场修**：正确的修法是只给第一段设界
-（`tokio::time::timeout` 包住 `.send()`，拿到头之后一个字节都不碰那条流）。
-但有些供应商/代理**会等到第一个 token 才发响应头** —— 对它们来说
-「拿到头」本身就是慢活，砍早了会把正常的慢当成故障。这个数要对着真实
-供应商量过再定，而不是在凌晨拍一个。
-
-严重性被一件事压住了：**用户有出口** —— `DELETE /runs/{id}`（界面上的
-停止键）能掐掉那一轮。所以它是「卡住直到你按停止」，不是「永久卡死」。
+已补齐本地 TCP 确定性单测（对端永不发响应头时触发超时；收到响应头后慢速吐流不被误杀）。详情记入 [roadmap-done.md](roadmap-done.md)。
 
 ### 看过但**不做**的
 
@@ -863,20 +850,11 @@ Markdown 转换、图表、页眉页脚这些我们自己写要花很久的部�
 > 静悄悄 —— 绝大多数会话此刻都没在跑，任何噪音的代价是每打开一个旧会话
 > 都来一次。
 >
-> ⚠️ **「哪些会话在跑」这个列表没做。原先写着「这个仓库做不了」——
-> 那个理由 2026-08-15 就不成立了。**
+> ✅ **「哪些会话在跑」跨设备列表已于 2026-12-13 落地。**
 >
-> 当时的论证是「会话表在记忆服务，`SessionDto` 加不了字段」。而会话表
-> **那天就搬进了 `cortex-store`**，是这个仓库自己的库。字段加得了，
-> owner 也枚举得出。
->
-> 这是「照着 roadmap 排期而不核代码」的又一个现场：一条被封死的待办，
-> 封条在两周前就掉了，而没人回来撕。**它现在是可做的**，只是仍然没人
-> 在等 —— 归到「等判据」，不是「做不了」。
->
-> 替代方案是**客户端自己记**「我发出去还没见到收尾的」（`ChatState.unfinished`）：
-> 不需要任何后端、桌面端与云端同一份代码，且恰好覆盖真实场景 ——
-> 「我发完就走了，回来看看」。局限是别的设备起的轮次看不到。
+> - `cortex-agentd` 新增 `GET /runs`（与 `cortex-local` 同名同构），并发向当前账号名下所有活跃云端沙箱与已连线反向隧道机器拉取 `GET /runs?local_only=1`（2 秒单节点超时、跳过不可达节点、按 `session_id` 去重、绝不 `ensure` 冷启动容器）。
+> - 桌面端 `cortex-local` 的 `GET /runs` 在非容器且未带 `local_only=1` 时合并远端列表，换设备即可看到所有在跑会话。
+> - Flutter `loadSessions` 自动拉取 `GET /runs` 同步到 `ChatState.unfinished`（老后端返回 404 时静默退化为本地记账）。
 >
 > 顺带纠正了三处在「客户端会一直连着」这个前提下写的行为，见那次提交：
 > `bridge_events` 里「send 失败就 break」（没人看时连工具调用都不记）、
@@ -1036,13 +1014,8 @@ goose 核过代码的 10 条；J：对照设计稿逐屏核过的 5 条），**2
 按**归哪个仓库**分了组 —— 搬的时候才发现那张表里大半根本不是这一侧的事
 （检索质量、cross-encoder、`relates_to`、多主同步……全在 Cormex）。
 
-这一侧还活着的三条，一句话版本：
-
-| | |
-|---|---|
-| **ASR** | 缺口在上游 —— goose 的 `MessageContent` 没有 Audio 变体。补齐约等于「一个变体 + 一个 `convert_audio`」，等上游或等一个明确需求 |
-| **移动端** | 桌面与 Web 先跑通。移动端是采集端，可后置 |
-| **HA** | 单机自托管，恢复期间服务是停的，RTO 就是停机时间 |
+这一侧剩余的「不排期」项与 2026-12-13 归档清掉的需求（重新接通 Cormex、LSP 代码导航、ASR、移动端、Cloud Hypervisor 路线）全部统一记在
+[roadmap-done.md](roadmap-done.md#决定不做--不排期--归档-2026-08-25)，这里不再维护平行副本。
 
 ---
 

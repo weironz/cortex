@@ -401,6 +401,7 @@ class ChatController extends Notifier<ChatState> {
         activeSessionId: active,
       );
       if (active != null) unawaited(_ensureTranscript(active));
+      unawaited(_refreshRunningSessions(seq, _api));
     } on CortexApiException catch (e) {
       if (_stale(seq)) return;
       state = state.copyWith(
@@ -414,6 +415,18 @@ class ChatController extends Notifier<ChatState> {
       if (_stale(seq)) return;
       state = state.copyWith(sessionsLoading: false, sessionsError: '$e');
     }
+  }
+
+  /// 拉取服务端跨设备运行中会话列表，合并到 [ChatState.unfinished]。
+  ///
+  /// 返回 `null`（老后端 404 / 网络失败 / 测试替身）时不动本地 `unfinished`；
+  /// 返回权威快照时同步增删，并始终保留本客户端当前仍在流式接收的会话。
+  Future<void> _refreshRunningSessions(int seq, CortexApi api) async {
+    final remoteRunning = await api.runningSessions();
+    if (remoteRunning == null || !_requestStillCurrent(seq, api)) return;
+    final next = {...remoteRunning, ...state.streamingTurns.keys};
+    if (setEquals(next, state.unfinished)) return;
+    state = state.copyWith(unfinished: next);
   }
 
   /// Reconciles the daemon's list with what is on screen.

@@ -10,12 +10,8 @@
 架构上的「为什么」在 [architecture.md](architecture.md)，这里只讲「怎么做」与
 「出错怎么办」。
 
-> **一句话总结**：`just bootstrap` 起环境，`just backup-all` 保数据，
-> `just drill` 证明备份真能用 —— 最后一条是最重要的。
->
-> 上线前还有三件必须做完的：`just notify-test`（备份坏了要有人知道）、
-> `just backup-key gen` + `card`（异地那份不能是明文，钥匙不能跟机器一起丢）、
-> 以及把 `just watchdog` 放进 cron（「该跑没跑」不会产生任何退出码）。
+> **现状说明（2026-12-13）**：`just bootstrap` 起本地环境，生产部署统一走 `ansible/`（`just node-provision` / `just node-deploy`）。
+> 本仓库原有的 `cortex-backup` 容器、Postgres WAL 归档与 `just backup-*` / `just drill` / `just watchdog` / `just notify-test` 脚本已全部下线移除；下文「二、备份与灾备」仅保留作历史架构笔记。
 
 ---
 
@@ -1112,13 +1108,6 @@ egress-proxy 换 scratch 之后也真机验过：沙箱容器经它访问放行�
 
 | 缺口 | 影响 | 后续 |
 |---|---|---|
-| **生产上 backup / drill 一次都没跑过** | 本机跑通了，生产那份 compose 也补齐了 WAL 归档，但没有一份生产 report。没演练过的备份等于没有备份 | 在节点上跑一次并留下 report |
-| **备份目录与数据盘是同一块** | 节点上 `CORTEX_BACKUP_DIR=/data/cortex/backup`，而 docker root 是 `/data/docker` —— 都在 `/dev/vdb`。那块盘挂了，数据和备份一起走 | 挑一块别的盘，或把异地镜像那条真的接上 |
-| **告警出口没有「送达确认」** | webhook 返回 200 不等于人看到了。钉钉/企业微信的关键词策略被拦下时也是 200 | 靠外部心跳服务反向兜底；`just notify-test` 至少能证明链路通 |
-| **本机备份目录仍是明文** | 加密只作用于出本机的那一份 | 本机磁盘加密交给 LUKS / BitLocker，不在备份脚本的职责内 |
-| **密钥托管全靠人** | 恢复卡没有真的存到机器外面的话，加密就是负资产 | 无法用脚本验证；`backup-key card` 只能提醒 |
-| **`--from-mirror` 只在本地镜像上验过** | 真正的第二个 S3 上目录标记行为可能不同 | `dirs.txt` 兜底已覆盖，但接上真 S3 后应再跑一次 |
-| **RTO 未在生产规模上验证** | 86 MiB 的库测出 43–83 s，几十 GB 时会是另一个量级 | 语料长到 GB 级后重测并更新承诺 |
-| **cortexd 无备份纳管** | 只备了 Postgres 与 blobs，配置与模型缓存没备 | 配置在 `.env`（本就不该入库），模型可重下，暂可接受 |
-| **单机自托管无高可用** | 恢复期间服务是停的，RTO 就是停机时间 | 需要 HA 时上流复制，那是另一套东西 |
-| **hash 后端的代理有效性会失效** | 语料上千条后 hash 与真实后端的差距会拉开 | 归 [Cormex](https://github.com/weironz/cormex) 管 —— 后端取舍与回归门都在那边 |
+| **单机自托管无高可用** | 维护或故障恢复期间服务中断 | 需要 HA 时上流复制与多副本，当前规模不做 |
+| **仓库内不再维护备份链路** | `cortex-backup`、PG WAL 归档与本机恢复演练脚本已于 2026-12-13 移除 | 如需数据容灾，请直接使用宿主机/云厂商磁盘快照或托管 Postgres 备份 |
+| **云端沙箱内核强隔离待切换** | 当前生产 ECS 为 Docker `runc` 软硬边界，尚未切到 gVisor `runsc` | 技术方向已于 2026-12-13 定案为 Docker + gVisor（见 [cloud-sandbox-runtime-selection-2026-10-23.md](cloud-sandbox-runtime-selection-2026-10-23.md)），按需实施 |

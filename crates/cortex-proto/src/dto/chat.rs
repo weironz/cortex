@@ -4,14 +4,13 @@ use super::attachments::AttachmentRef;
 
 // ──────────────────────────── /chat ────────────────────────────
 
-/// 这一轮要打扰用户到什么程度。对齐 Claude Code 的模式菜单。
+/// 这一轮要打扰用户到什么程度，以及是否锁定为只读规划。对齐 Claude Code 的模式菜单。
 ///
-/// # 为什么是三档，而不是照抄五档
+/// # 为什么是四档，而不是把 Auto 也塞进来
 ///
-/// Claude Code 的菜单里还有 Plan（先出方案再动手）与 Auto（模型自己判断）。
-/// 那两个各自是独立功能 —— 前者要一整套「计划-批准-执行」的流程，
-/// 后者要一个判定器 —— 与「问不问」这件事无关，塞进同一个枚举只会让
-/// 这里看起来做完了而实际上有两个空壳。
+/// `Plan`（只读探索与方案设计）直接落在权限闸门上：只开放只读工具，拒绝一切
+/// 写入、命令执行与外部副作用；用户审阅方案后切回执行档位即可动手。
+/// `Auto`（模型自己判断风险）需要独立的风险分类器，目前不做，避免留空壳。
 ///
 /// # 为什么放 cortex-proto
 ///
@@ -25,6 +24,8 @@ pub enum PermissionMode {
     /// 逐条确认：写文件与执行命令都问，越界也问。**默认**。
     #[default]
     Ask,
+    /// 只读规划：仅开放只读工具，禁止写文件、执行命令与外部写操作；用于调研和出方案。
+    Plan,
     /// 自动改文件：写不问，执行才问。越界仍然问 —— 越界与风险是两件事。
     AcceptEdits,
     /// 完全放行：本机按当前用户完整权限执行，不经过进程沙箱；云端仍在容器内。
@@ -53,6 +54,7 @@ impl PermissionMode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Ask => "ask",
+            Self::Plan => "plan",
             Self::AcceptEdits => "accept_edits",
             Self::Bypass => "bypass_full_access_v1",
             Self::LegacyBypass => "bypass_legacy_safe",
@@ -74,11 +76,12 @@ impl std::str::FromStr for PermissionMode {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().replace('-', "_").as_str() {
             "ask" => Ok(Self::Ask),
+            "plan" => Ok(Self::Plan),
             "accept_edits" => Ok(Self::AcceptEdits),
             "bypass_full_access_v1" => Ok(Self::Bypass),
             "bypass" => Ok(Self::LegacyBypass),
             other => Err(format!(
-                "认不出的权限档 {other:?}，可选：ask / accept-edits / \
+                "认不出的权限档 {other:?}，可选：ask / plan / accept-edits / \
                  bypass-full-access-v1"
             )),
         }

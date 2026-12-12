@@ -4,6 +4,17 @@
 
 ---
 
+## 2026-12-13 · 工程硬化、能力补齐与需求清理
+
+1. **`Remote::llm_stream` 首响应头超时**：在 `crates/cortex-local/src/remote.rs` 给 `.send()` 增加 `tokio::time::timeout`（默认 120 秒，`CORTEX_LLM_HEADER_TIMEOUT_SECS` 可覆盖），拿到响应头后不限制流本体；补齐两条本地 TCP 确定性单测（永不发响应头超时、慢速流本体不误杀）。
+2. **上游依赖替换（移除 `third_party/libsqlite3-sys/`）**：将 `sqlx` 升至 `0.9.1`、`libsqlite3-sys` 升至 `0.40.0`（内嵌 SQLite 3.54.1，已含 Windows WAL/SHM 官方修复），`computer-dispatch-ledger` 全部 58 项测试（含两条 Windows SHM 映射回归）通过后，彻底删除约 10.5 MB 的 vendored 目录及 Dockerfile / 发布脚本 / NOTICE 引用。
+3. **云端沙箱运行时升级方案重评定案**：结合当前 2C/3.5G 云 ECS 无 `/dev/kvm` 与多服务共机现实约束，明确选定 **Docker + gVisor（`runsc`，`systrap`）** 为唯一升级目标方向，否决归档 Cloud Hypervisor 路线，见 [cloud-sandbox-runtime-selection-2026-10-23.md](cloud-sandbox-runtime-selection-2026-10-23.md)。
+4. **Plan 只读规划模式**：新增 `PermissionMode::Plan`（线上值 `plan`），在 `ApprovalPolicy` 增加优先级高于 `bypass` 的 `read_only` 与 `Gate::Deny`，`Turn` 自动裁减发给模型的工具目录至 `Risk::Safe` 并在系统提示词注入只读规划说明，Rust / CLI / Flutter 全链路落地并补齐单测。
+5. **跨设备「运行中会话」列表**：`cortex-agentd` 在受保护路由新增 `GET /runs`（并发扇出当前账号活跃沙箱容器与反向隧道机器的 `GET /runs?local_only=1`，2 秒超时、容错、按 `session_id` 去重且不触发 `ensure`），`cortex-local` 桌面端合并远端运行列表，Flutter `loadSessions` 自动拉取并同步至 `ChatState.unfinished`。
+6. **备份文档残留清理与需求裁剪**：同步清理 `docs/install.md`、`docs/operations.md`、`docs/release.md` 残留的 `just drill` / `just notify-test` 等已下线备份指引；将「重新接通长期记忆（Cormex）」「LSP 代码导航」「ASR 语音」「移动端」归档至下方明确不做清单。
+
+---
+
 ### MCP 配置路径可注入 —— 一条会因为机器状态变红的测试，变成确定的（归档 2026-08-28）
 
 `local_agent_test` 起的是**真的** `cortex-local`，而它会去读**开发机上
@@ -390,13 +401,16 @@ hyper 的 `OnUpgrade`，一律 426，于是三条断言全绿而什么都没测�
 | **tree-sitter 符号索引** | goose 那份是 2600 行 + 9 个语法 crate。编译代价换的能力，`shell` + `grep` 够到八成 |
 | **离线检索** | 定案：**不做本地第二个检索引擎**。它不是「加一个本地库」，是把整个检索引擎写第二遍（pgvector / tsvector / advisory lock 在 SQLite 上都没有对应物），第二遍必然更弱、失效方式静默。离线时还算不出 embedding、调不了抽取用的 LLM。能做的是**写入不丢**（本地 append-only 队列）。完整理由见 [architecture.md](architecture.md) |
 | **服务端之间的多主同步** | 上一行的前置。冲突、因果序、双向游标都要重新设计，[memory.md §九](memory.md) 把星型拓扑写死正是为了不碰它 |
+| **重新接通长期记忆（Cormex）** | 2026-12-13 明确取消。记忆引擎已独立为 [Cormex](https://github.com/weironz/cormex)，Cortex 专注做好通用 Agent 本体（会话持久层、沙箱与权限、桌面/云统一循环），不再接回长期记忆 |
+| **LSP 代码导航（自建内置）** | 2026-12-13 归档不做。不在 agent 进程内维护多语言 language server 生命周期；重度大仓符号导航直接按需挂载外部 LSP MCP server |
+| **ASR 语音输入** | 2026-12-13 归档不做。上游 goose 缺 Audio 变体且无明确产品需求，不自建音频协议与交叉编译链路 |
+| **移动端客户端** | 2026-12-13 归档不做。聚焦桌面端（Windows / macOS / Linux）与 Web 端 |
+| **Cloud Hypervisor 云端沙箱路线** | 2026-12-13 重评否决。当前 2C/3.5G 云 ECS 无 `/dev/kvm`，维持 Docker + gVisor（`runsc`）唯一升级方向，见 [cloud-sandbox-runtime-selection-2026-10-23.md](cloud-sandbox-runtime-selection-2026-10-23.md) |
 
 ### 二、这一侧还活着，但没排期
 
 | | 为什么不排 |
 |---|---|
-| **ASR** | 三条路都堵：本地 Whisper 要绑 C 依赖 + 六端交叉编译；云 API 得自己写 HTTP 客户端（正是取件要避开的活）；最近的一条是多模态 LLM 直接吃音频，**缺口只在 goose 的 `MessageContent` 没有 Audio 变体**。补齐约等于「一个变体 + 一个 `convert_audio`」，等上游或等一个明确需求 |
-| **移动端** | 桌面与 Web 先跑通；移动端是采集端，可后置 |
 | **HA** | 单机自托管，恢复期间服务是停的，RTO 就是停机时间 |
 | **会话标题改回派生** | 没有 unrename 操作，要放宽 CHECK 约束 + 迁移。收益太小 |
 | **视频处理** | 抽帧频率、场景切分未定，投入产出比在 v1 不成立 |

@@ -188,6 +188,18 @@ impl Tunnels {
             .cloned()
     }
 
+    /// 列出这个用户当前在线的全部反向隧道 `(agent_id, Handle)`。
+    ///
+    /// 供 `GET /runs` 扇出汇总该用户各台已连线桌面机器上的运行中轮次。
+    #[must_use]
+    pub fn handles_for_owner(&self, owner: &str) -> Vec<(String, Handle)> {
+        self.lock()
+            .iter()
+            .filter(|((o, _), _)| o == owner)
+            .map(|((_, agent_id), handle)| (agent_id.clone(), handle.clone()))
+            .collect()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), Handle>> {
         self.inner
             .lock()

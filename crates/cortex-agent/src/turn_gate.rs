@@ -17,6 +17,8 @@ pub enum Gate {
     Allow,
     /// 必须先问用户。由 [`crate::turn::ToolHost::confirm`] 去问
     Ask,
+    /// 策略直接禁止（例如只读规划模式下禁止非只读工具），不弹确认框
+    Deny,
 }
 
 /// 一次确认的最终答复。
@@ -117,6 +119,14 @@ pub struct ApprovalPolicy {
     /// 分开之后还有一个好处：`decide` 仍是纯粹的风险判断，
     /// 「用户选了完全放行」这件事在代码里是一个能被搜到的名字。
     pub bypass: bool,
+    /// 只读规划模式（Plan）：只放行 [`Risk::Safe`]，高于此档的工具直接 [`Gate::Deny`]。
+    ///
+    /// # 为什么是独立字段且优先级高于 `bypass`
+    ///
+    /// 只读模式要表达的是「这一轮绝对不改任何状态，也不必弹确认框」，而不是
+    /// 「把确认阈值调到最高」（那仍然会弹确认框，且用户点允许就改出去了）。
+    /// 当 `read_only` 为真时，即使 `bypass` 被误设为 `true` 也不得放行写入或执行。
+    pub read_only: bool,
 }
 
 impl Default for ApprovalPolicy {
@@ -124,13 +134,37 @@ impl Default for ApprovalPolicy {
         Self {
             confirm_at: Risk::Write,
             bypass: false,
+            read_only: false,
         }
     }
 }
 
 impl ApprovalPolicy {
+    /// 只读规划策略：仅放行 [`Risk::Safe`]，其余工具一律 [`Gate::Deny`]。
+    #[must_use]
+    pub const fn read_only() -> Self {
+        Self {
+            confirm_at: Risk::Write,
+            bypass: false,
+            read_only: true,
+        }
+    }
+
+    /// 当前是否锁定为只读规划模式。
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     #[must_use]
     pub fn decide(&self, tool: &str, risk: Risk) -> Gate {
+        if self.read_only {
+            if risk == Risk::Safe {
+                return Gate::Allow;
+            }
+            tracing::debug!(tool, ?risk, "只读规划模式，直接拒绝非只读工具");
+            return Gate::Deny;
+        }
         if self.bypass || risk < self.confirm_at {
             return Gate::Allow;
         }
@@ -138,11 +172,19 @@ impl ApprovalPolicy {
         Gate::Ask
     }
 
-    /// 连越界都不问。见 [`Self::bypass`]。
+    /// 连越界都不问。见 [`Self::bypass`]。只读模式下永不为真。
     #[must_use]
     pub const fn bypasses_everything(&self) -> bool {
-        self.bypass
+        self.bypass && !self.read_only
     }
+}
+
+/// 只读规划模式下拦截非只读工具时回传给模型的话。
+pub(crate) fn plan_refusal(tool: &str) -> String {
+    format!(
+        "当前处于「只读规划（Plan）」模式，禁止调用有写入或执行副作用的工具 {tool}。\
+         请继续使用只读工具完成调研并输出完整方案；待用户确认并切回执行权限档后再动手修改。"
+    )
 }
 
 /// 被拒时回传给模型的话。
@@ -220,6 +262,7 @@ mod tests {
             let p = ApprovalPolicy {
                 confirm_at,
                 bypass: false,
+                read_only: false,
             };
             assert!(
                 !attended_conflict(true, &p),
@@ -235,6 +278,7 @@ mod tests {
         let bypass = ApprovalPolicy {
             confirm_at: Risk::Write,
             bypass: true,
+            read_only: false,
         };
         assert!(
             !attended_conflict(true, &bypass),
@@ -247,6 +291,45 @@ mod tests {
         assert!(
             !attended_conflict(false, &ApprovalPolicy::default()),
             "没声明有人在场时这条检查与本轮无关 —— 那种部署靠的是内核沙箱"
+        );
+    }
+
+    #[test]
+    fn read_only_policy_denies_writes_and_overrides_bypass() {
+        let plan = ApprovalPolicy::read_only();
+        assert_eq!(
+            plan.decide("read_file", Risk::Safe),
+            Gate::Allow,
+            "只读规划模式必须允许 Safe 工具读代码与调研"
+        );
+        assert_eq!(
+            plan.decide("write_file", Risk::Write),
+            Gate::Deny,
+            "只读规划模式必须直接拒绝 Write 工具，不得弹确认"
+        );
+        assert_eq!(
+            plan.decide("shell", Risk::Execute),
+            Gate::Deny,
+            "只读规划模式必须直接拒绝 Execute 工具，不得弹确认"
+        );
+        assert!(
+            !attended_conflict(true, &plan),
+            "只读规划模式不会自动放行 Execute，不触发有人在场配置矛盾"
+        );
+
+        let mixed = ApprovalPolicy {
+            confirm_at: Risk::Safe,
+            bypass: true,
+            read_only: true,
+        };
+        assert!(
+            !mixed.bypasses_everything(),
+            "read_only 为真时，bypass 标志不得生效"
+        );
+        assert_eq!(
+            mixed.decide("shell", Risk::Execute),
+            Gate::Deny,
+            "read_only 优先级必须高于 bypass"
         );
     }
 }

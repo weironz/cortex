@@ -106,6 +106,38 @@ mixin _ChatEndpoints on HttpCortexApiBase {
   }
 
   @override
+  Future<Set<String>?> runningSessions() async {
+    final http.Response response;
+    try {
+      response = await _client
+          .get(
+            _uri('/runs'),
+            headers: _headers(const {'accept': 'application/json'}),
+          )
+          .timeout(const Duration(seconds: 3));
+    } on Object {
+      return null;
+    }
+    if (response.statusCode != 200) return null;
+    try {
+      final body = jsonDecode(utf8.decode(response.bodyBytes));
+      if (body is! Map<String, Object?>) return null;
+      final raw = body['runs'];
+      if (raw is! List) return const {};
+      final ids = <String>{};
+      for (final item in raw) {
+        if (item is Map<String, Object?>) {
+          final id = item['session_id'];
+          if (id is String && id.isNotEmpty) ids.add(id);
+        }
+      }
+      return ids;
+    } on Object {
+      return null;
+    }
+  }
+
+  @override
   Stream<ChatEvent> attachChat(String sessionId) async* {
     // GET，没有 body。**与 `chat` 走同一个解析**（`_events`）：重挂拿到的
     // 是「重放 + 后续」拼成的一条流，形状与新发那条一模一样 ——

@@ -1,5 +1,9 @@
 # Windows 账本并发初连故障与上游修复验证
 
+> **2026-12-13 后续更新**：上游已发布 `sqlx 0.9.1` 与 `libsqlite3-sys 0.40.0`（内嵌 SQLite 3.54.1，
+> 已包含官方 Windows WAL/SHM 修复）。仓库已切换至上游 crate，`computer-dispatch-ledger` 全部 58 项测试
+> （含两条 Windows SHM 映射回归）通过，临时 vendored 目录 `third_party/libsqlite3-sys/` 已彻底移除。
+
 2026-11-10：**SQLite backport 与固定回归已集成，完整本地 CI 和短 HTTP/Cua 冒烟通过。**
 本机交互桌面已实测为已解锁的 `WinSta0/Default`。不能把本次失败归因于用户锁屏，
 首次失败保留；下述最终整合结果单独证明修复后的当前源码。

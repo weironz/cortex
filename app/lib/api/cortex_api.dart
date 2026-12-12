@@ -246,6 +246,8 @@ mixin UsageUnsupported {
 }
 
 mixin RunAttachUnsupported {
+  Future<Set<String>?> runningSessions() async => null;
+
   Stream<ChatEvent> attachChat(String sessionId) => Stream<ChatEvent>.error(
     const CortexApiException('这个后端没有可重挂的轮次。', statusCode: 404),
   );

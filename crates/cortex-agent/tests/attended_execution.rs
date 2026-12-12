@@ -153,6 +153,7 @@ fn execute_is_the_highest_risk_which_is_what_makes_attended_safe() {
         let policy = ApprovalPolicy {
             confirm_at,
             bypass: false,
+            read_only: false,
         };
         assert_eq!(
             policy.decide("shell", Risk::Execute),
@@ -197,6 +198,7 @@ fn the_attended_flag_actually_reaches_the_sandbox_policy() {
         .with_policy(ApprovalPolicy {
             confirm_at: Risk::Write,
             bypass: false,
+            read_only: false,
         })
         .attended();
     assert_eq!(

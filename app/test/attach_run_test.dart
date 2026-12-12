@@ -44,6 +44,12 @@ class _RunningApi extends MockCortexApi {
     ImagePrefs? imagePrefs,
   }) => sent.stream;
 
+  /// 模拟跨设备运行中会话列表。`null` 表示不模拟服务端 `/runs` 快照。
+  Set<String>? remoteRunning;
+
+  @override
+  Future<Set<String>?> runningSessions() async => remoteRunning;
+
   @override
   Stream<ChatEvent> attachChat(String sessionId) {
     attachCalls++;
@@ -182,6 +188,31 @@ void main() {
       c.read(chatControllerProvider).unfinished,
       isNot(contains(id)),
       reason: '见到收尾就要撤 —— 一个撤不掉的「正在跑」比没有徽章更糟',
+    );
+  });
+
+  test('跨设备正在跑的会话在 loadSessions 时进入 unfinished，结束后自动撤掉', () async {
+    final api = _RunningApi(attachable: 'sess_remote')
+      ..remoteRunning = {'sess_remote'};
+    final c = boot(api);
+    final ctrl = c.read(chatControllerProvider.notifier);
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+
+    expect(
+      c.read(chatControllerProvider).unfinished,
+      contains('sess_remote'),
+      reason: '另一台设备或云端沙箱里正在跑的会话，拉列表后就该亮出运行徽章',
+    );
+
+    // 另一端跑完了：下一次刷新返回空集，徽章应自动撤掉
+    api.remoteRunning = const {};
+    await ctrl.loadSessions();
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+
+    expect(
+      c.read(chatControllerProvider).unfinished,
+      isNot(contains('sess_remote')),
+      reason: '远端已不再运行的会话应当随刷新撤掉运行徽章',
     );
   });
 }

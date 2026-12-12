@@ -444,14 +444,6 @@ cp third_party/cua/SBOM.spdx.json "${CUA_STAGE}/SBOM.spdx.json"
 cp third_party/cua/README.md "${CUA_STAGE}/README.md"
 ok "已随包放入 Cua Driver ${CUA_DRIVER_VERSION} 与许可证/NOTICE"
 
-# 本地 path patch 不再由 registry 提供分发材料；保留其许可和固定补丁来源。
-SQLITE_LICENSE_STAGE="${STAGE}/licenses/libsqlite3-sys"
-mkdir -p "${SQLITE_LICENSE_STAGE}"
-for f in LICENSE README.cortex.md CORTEX-PROVENANCE.json; do
-    [ -f "third_party/libsqlite3-sys/${f}" ] || die "SQLite backport 缺少分发材料：${f}"
-    cp "third_party/libsqlite3-sys/${f}" "${SQLITE_LICENSE_STAGE}/${f}"
-done
-
 # ── 3. 补 MSVC 运行库 ─────────────────────────────────────
 # 见文件头。这三个是实测的 import 闭包（msvcp140 只再依赖另外两个），
 # 不是「CMake 那一大包都抄过来」

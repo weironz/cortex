@@ -331,6 +331,36 @@ impl DelegatedTokens {
         Some(hit)
     }
 
+    /// 这个用户在当前进程里所有未过期、按 [`DelegatedScope::key`] 去重后的
+    /// `(scope_key, token)`。
+    ///
+    /// 供 `GET /runs` 扇出查询该用户所有活跃云端沙箱容器里的运行中轮次；
+    /// 同一 `scope_key` 下若存在多把未过期令牌，取最新续期的那一把。
+    #[must_use]
+    pub fn active_for_owner(&self, owner: &str) -> Vec<(String, String)> {
+        let Ok(guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        let mut by_key: HashMap<String, (String, Instant)> = HashMap::new();
+        for (tok, (scope, at)) in guard.iter() {
+            if scope.owner != owner || now.duration_since(*at) >= TTL {
+                continue;
+            }
+            let key = scope.key();
+            match by_key.get(&key) {
+                Some((_, prev_at)) if *prev_at >= *at => {}
+                _ => {
+                    by_key.insert(key, (tok.clone(), *at));
+                }
+            }
+        }
+        by_key
+            .into_iter()
+            .map(|(key, (tok, _))| (key, tok))
+            .collect()
+    }
+
     /// 作废。调用方是 `DELETE /delegated-tokens` —— 一个自己编排沙箱的
     /// 第三方把容器停掉之后收回那把钥匙。
     ///
@@ -719,6 +749,48 @@ mod tests {
         assert!(
             book.find_by_key("u2").is_none(),
             "按 key 找必须是精确匹配。撞上别人那把的后果是把 A 的令牌塞进 B 的容器"
+        );
+    }
+
+    #[test]
+    fn active_for_owner_filters_and_deduplicates_by_scope() {
+        let book = DelegatedTokens::default();
+        let s1 = DelegatedScope {
+            owner: "u1".into(),
+            session_id: "sess1".into(),
+            project: None,
+        };
+        let s1_dup = DelegatedScope {
+            owner: "u1".into(),
+            session_id: "sess2".into(),
+            project: None,
+        };
+        let s1_proj = DelegatedScope {
+            owner: "u1".into(),
+            session_id: "sess3".into(),
+            project: Some("projA".into()),
+        };
+        let s2 = DelegatedScope {
+            owner: "u2".into(),
+            session_id: "sess9".into(),
+            project: None,
+        };
+        book.issue(s1.clone());
+        book.issue(s1_dup);
+        book.issue(s1_proj.clone());
+        book.issue(s2);
+
+        let mut keys: Vec<String> = book
+            .active_for_owner("u1")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        keys.sort();
+        let mut expected = vec![s1.key(), s1_proj.key()];
+        expected.sort();
+        assert_eq!(
+            keys, expected,
+            "active_for_owner 必须按 scope_key 去重，且严格隔离其他 owner"
         );
     }
 }

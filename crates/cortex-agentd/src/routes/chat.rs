@@ -338,6 +338,198 @@ pub(super) async fn attach_run(
     .await
 }
 
+/// `GET /runs` 汇总条目 —— 与 `cortex-local::runs::RunSummary` 线格式逐字一致。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct RunSummaryDto {
+    session_id: String,
+    started_at: String,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct RunsListDto {
+    #[serde(default)]
+    runs: Vec<RunSummaryDto>,
+}
+
+/// `GET /runs` 单个后端节点（容器或反向隧道）的最大等待时间。
+///
+/// 列表展示是尽最大努力的跨设备视角：一台休眠笔记本或正在退出的容器不应拖住
+/// 整页会话列表的刷新。
+const LIST_RUNS_PEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// 向一个活跃沙箱容器拉取 `GET /runs?local_only=1`。
+async fn fetch_container_runs(
+    st: &AgentState,
+    scope_key: String,
+    token: String,
+) -> Vec<RunSummaryDto> {
+    // 不走 `ensure`：列运行中会话绝不冷启动新容器。
+    let handle = match st.runner().status(&scope_key).await {
+        Ok(Some(h)) => h,
+        Ok(None) => return Vec::new(),
+        Err(e) => {
+            tracing::debug!(scope = %scope_key, error = %e, "查询沙箱状态失败，跳过运行中轮次汇总");
+            return Vec::new();
+        }
+    };
+    let url = format!(
+        "{}/runs?local_only=1",
+        handle.addr.endpoint().trim_end_matches('/')
+    );
+    let mut req = st
+        .http()
+        .get(&url)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    if let Some(target) = handle.addr.route_target() {
+        req = req.header(crate::sandbox_proxy::ROUTE_HEADER, target);
+    }
+    let resp = match tokio::time::timeout(LIST_RUNS_PEER_TIMEOUT, req.send()).await {
+        Ok(Ok(r)) if r.status().is_success() => r,
+        Ok(Ok(r)) => {
+            tracing::debug!(scope = %scope_key, status = %r.status(), "沙箱 /runs 返回非 2xx，跳过");
+            return Vec::new();
+        }
+        Ok(Err(e)) => {
+            tracing::debug!(scope = %scope_key, error = %e, "沙箱 /runs 请求失败，跳过");
+            return Vec::new();
+        }
+        Err(_) => {
+            tracing::debug!(scope = %scope_key, "沙箱 /runs 超时，跳过");
+            return Vec::new();
+        }
+    };
+    match tokio::time::timeout(LIST_RUNS_PEER_TIMEOUT, resp.json::<RunsListDto>()).await {
+        Ok(Ok(list)) => list.runs,
+        Ok(Err(e)) => {
+            tracing::debug!(scope = %scope_key, error = %e, "沙箱 /runs 解析失败，跳过");
+            Vec::new()
+        }
+        Err(_) => {
+            tracing::debug!(scope = %scope_key, "沙箱 /runs 读取响应体超时，跳过");
+            Vec::new()
+        }
+    }
+}
+
+/// 经反向隧道向一台已连线本机 agent 拉取 `GET /runs?local_only=1`。
+async fn fetch_tunnel_runs(
+    agent_id: String,
+    mut handle: crate::tunnel::Handle,
+) -> Vec<RunSummaryDto> {
+    let req = match axum::http::Request::builder()
+        .method(axum::http::Method::GET)
+        .uri("http://worker/runs?local_only=1")
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", handle.attach_token),
+        )
+        .body(axum::body::Body::empty())
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::debug!(%agent_id, error = %e, "构造隧道 /runs 请求失败");
+            return Vec::new();
+        }
+    };
+    let resp =
+        match tokio::time::timeout(LIST_RUNS_PEER_TIMEOUT, handle.send.send_request(req)).await {
+            Ok(Ok(r)) if r.status().is_success() => r,
+            Ok(Ok(r)) => {
+                tracing::debug!(%agent_id, status = %r.status(), "隧道 /runs 返回非 2xx，跳过");
+                return Vec::new();
+            }
+            Ok(Err(e)) => {
+                tracing::debug!(%agent_id, error = %e, "隧道 /runs 请求失败，跳过");
+                return Vec::new();
+            }
+            Err(_) => {
+                tracing::debug!(%agent_id, "隧道 /runs 超时，跳过");
+                return Vec::new();
+            }
+        };
+    use http_body_util::BodyExt as _;
+    let bytes = match tokio::time::timeout(LIST_RUNS_PEER_TIMEOUT, resp.into_body().collect()).await
+    {
+        Ok(Ok(collected)) => collected.to_bytes(),
+        Ok(Err(e)) => {
+            tracing::debug!(%agent_id, error = %e, "隧道 /runs 读取响应体失败，跳过");
+            return Vec::new();
+        }
+        Err(_) => {
+            tracing::debug!(%agent_id, "隧道 /runs 读取响应体超时，跳过");
+            return Vec::new();
+        }
+    };
+    match serde_json::from_slice::<RunsListDto>(&bytes) {
+        Ok(list) => list.runs,
+        Err(e) => {
+            tracing::debug!(%agent_id, error = %e, "隧道 /runs 解析失败，跳过");
+            Vec::new()
+        }
+    }
+}
+
+/// `GET /runs` —— 当前账号名下所有正在跑的跨设备会话列表。
+///
+/// 并发向该账号全部活跃云端沙箱与已连线反向隧道机器拉取 `GET /runs?local_only=1`，
+/// 跳过不可达节点，按 `session_id` 去重后返回与 `cortex-local` 同构的 `{"runs":[...]}`。
+pub(super) async fn list_runs(State(st): State<AgentState>, headers: HeaderMap) -> Response {
+    let owner = crate::accounts::current_user(&st, &headers).await;
+
+    let container_targets = st.delegations().active_for_owner(&owner);
+    let tunnel_targets = st.tunnels().handles_for_owner(&owner);
+
+    let container_futs = container_targets
+        .into_iter()
+        .map(|(scope_key, token)| fetch_container_runs(&st, scope_key, token));
+    let tunnel_futs = tunnel_targets
+        .into_iter()
+        .map(|(agent_id, handle)| fetch_tunnel_runs(agent_id, handle));
+
+    let (container_results, tunnel_results) = futures::future::join(
+        futures::future::join_all(container_futs),
+        futures::future::join_all(tunnel_futs),
+    )
+    .await;
+
+    // 按 session_id 去重，重复时保留更早的 started_at。
+    let mut by_session: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    for batch in container_results.into_iter().chain(tunnel_results) {
+        for item in batch {
+            if item.session_id.is_empty() {
+                continue;
+            }
+            by_session
+                .entry(item.session_id)
+                .and_modify(|existing| {
+                    if !item.started_at.is_empty()
+                        && (existing.is_empty() || item.started_at < *existing)
+                    {
+                        *existing = item.started_at.clone();
+                    }
+                })
+                .or_insert(item.started_at);
+        }
+    }
+
+    let mut runs: Vec<RunSummaryDto> = by_session
+        .into_iter()
+        .map(|(session_id, started_at)| RunSummaryDto {
+            session_id,
+            started_at,
+        })
+        .collect();
+    runs.sort_by(|a, b| {
+        b.started_at
+            .cmp(&a.started_at)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+
+    use axum::response::IntoResponse as _;
+    axum::Json(serde_json::json!({ "runs": runs })).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,6 +557,7 @@ mod tests {
     async fn attaching_and_answering_never_start_a_container() {
         let app = router(topology_state());
         for (method, uri, want) in [
+            (Method::GET, "/runs", StatusCode::OK),
             (Method::GET, "/sandbox/runs/S1", StatusCode::NOT_FOUND),
             (Method::GET, "/confirmations", StatusCode::CONFLICT),
             (Method::POST, "/confirmations", StatusCode::CONFLICT),
@@ -529,5 +722,207 @@ mod tests {
             "404 是 axum 的兜底而不是这个 handler 给的（正文是 {text:?}）—— \
              路径没挂上。客户端会看到「这个会话没在跑」，而它其实在跑"
         );
+    }
+
+    /// `GET /runs` 聚合同一账号多个活跃沙箱的运行中会话，隔离其他账号，且跳过不可达节点。
+    #[tokio::test]
+    async fn list_runs_aggregates_owner_containers_and_isolates_tenants() {
+        use crate::delegated_token::DelegatedScope;
+        use crate::runner::{DirEntry, SandboxAddr, SandboxHandle, SandboxRunner};
+        use axum::routing::get;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        // 起两个模拟沙箱容器的本地 HTTP 服务：一个属于当前账号、一个属于别人。
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("绑定端口 A");
+        let addr_a = listener_a.local_addr().expect("读取地址 A");
+        let app_a = axum::Router::new().route(
+            "/runs",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "runs": [
+                        { "session_id": "S_A1", "started_at": "2026-12-13T01:00:00Z" }
+                    ]
+                }))
+            }),
+        );
+        let server_a = tokio::spawn(async move {
+            let _ = axum::serve(listener_a, app_a).await;
+        });
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("绑定端口 B");
+        let addr_b = listener_b.local_addr().expect("读取地址 B");
+        let app_b = axum::Router::new().route(
+            "/runs",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "runs": [
+                        { "session_id": "S_OTHER", "started_at": "2026-12-13T01:01:00Z" }
+                    ]
+                }))
+            }),
+        );
+        let server_b = tokio::spawn(async move {
+            let _ = axum::serve(listener_b, app_b).await;
+        });
+
+        struct StaticRunner {
+            handles: HashMap<String, SandboxHandle>,
+        }
+
+        #[async_trait::async_trait]
+        impl SandboxRunner for StaticRunner {
+            fn callback(&self) -> &str {
+                "http://sandbox-callback.invalid:8080"
+            }
+
+            async fn callback_visible(&self) -> bool {
+                false
+            }
+
+            async fn ensure(
+                &self,
+                _scope: &str,
+                _spec: &str,
+                _token: &str,
+            ) -> cortex_core::Result<SandboxHandle> {
+                Err(cortex_core::CortexError::Invalid(
+                    "GET /runs 不得触发 ensure".into(),
+                ))
+            }
+
+            async fn status(&self, scope: &str) -> cortex_core::Result<Option<SandboxHandle>> {
+                Ok(self.handles.get(scope).cloned())
+            }
+
+            async fn stop(&self, _scope: &str) -> cortex_core::Result<()> {
+                Ok(())
+            }
+
+            async fn export_workspace(&self, _scope: &str) -> cortex_core::Result<bytes::Bytes> {
+                Ok(bytes::Bytes::new())
+            }
+
+            async fn import_workspace(
+                &self,
+                _scope: &str,
+                _tar: bytes::Bytes,
+            ) -> cortex_core::Result<()> {
+                Ok(())
+            }
+
+            async fn list_dir(
+                &self,
+                _scope: &str,
+                _path: &str,
+            ) -> cortex_core::Result<Vec<DirEntry>> {
+                Ok(Vec::new())
+            }
+
+            async fn read_file(
+                &self,
+                _scope: &str,
+                _path: &str,
+            ) -> cortex_core::Result<bytes::Bytes> {
+                Ok(bytes::Bytes::new())
+            }
+
+            async fn write_file(
+                &self,
+                _scope: &str,
+                _path: &str,
+                _bytes: bytes::Bytes,
+            ) -> cortex_core::Result<()> {
+                Ok(())
+            }
+
+            async fn workspace_bytes(&self, _scope: &str) -> cortex_core::Result<Option<u64>> {
+                Ok(None)
+            }
+
+            fn watch_oom(&self) -> Option<futures::stream::BoxStream<'static, String>> {
+                None
+            }
+        }
+
+        let scope_mine = DelegatedScope {
+            owner: "user-a".into(),
+            session_id: "S_A1".into(),
+            project: None,
+        };
+        let scope_dead = DelegatedScope {
+            owner: "user-a".into(),
+            session_id: "S_DEAD".into(),
+            project: Some("proj-dead".into()),
+        };
+        let scope_other = DelegatedScope {
+            owner: "user-b".into(),
+            session_id: "S_OTHER".into(),
+            project: None,
+        };
+
+        let mut handles = HashMap::new();
+        handles.insert(
+            scope_mine.key(),
+            SandboxHandle {
+                name: "c-mine".into(),
+                addr: SandboxAddr::Direct(format!("http://{addr_a}")),
+            },
+        );
+        // scope_dead 没有容器（status 返回 None），模拟已回收的容器
+        handles.insert(
+            scope_other.key(),
+            SandboxHandle {
+                name: "c-other".into(),
+                addr: SandboxAddr::Direct(format!("http://{addr_b}")),
+            },
+        );
+
+        let st = AgentState::new(
+            Arc::new(StaticRunner { handles }),
+            reqwest::Client::new(),
+            None,
+            None,
+            None,
+            crate::auth::AuthMode::Disabled,
+            None,
+        );
+        st.delegations().issue(scope_mine);
+        st.delegations().issue(scope_dead);
+        st.delegations().issue(scope_other);
+        let token_a = st
+            .access_book()
+            .issue_for_test("user-a", std::time::Duration::from_secs(60));
+
+        let resp = router(st)
+            .oneshot(
+                Request::builder()
+                    .uri("/runs")
+                    .header(header::AUTHORIZATION, format!("Bearer {token_a}"))
+                    .body(Body::empty())
+                    .expect("构造请求"),
+            )
+            .await
+            .expect("router 不失败");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("读 body");
+        let parsed: serde_json::Value = serde_json::from_slice(&body).expect("JSON 响应");
+        let ids: Vec<&str> = parsed["runs"]
+            .as_array()
+            .expect("runs 应为数组")
+            .iter()
+            .filter_map(|v| v["session_id"].as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["S_A1"],
+            "只应返回当前账号活跃容器的运行中会话，不得泄露其他账号会话"
+        );
+
+        server_a.abort();
+        server_b.abort();
     }
 }

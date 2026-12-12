@@ -28,6 +28,12 @@ class PermissionModeChip extends ConsumerWidget {
     final scheme = theme.colorScheme;
     final mode = ref.watch(permissionModeProvider);
     final danger = mode == PermissionMode.bypass;
+    final planning = mode == PermissionMode.plan;
+    final tint = danger
+        ? scheme.error
+        : planning
+        ? scheme.primary
+        : scheme.onSurfaceVariant;
 
     return Tooltip(
       message: mode.blurb,
@@ -39,30 +45,28 @@ class PermissionModeChip extends ConsumerWidget {
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(
-                danger ? Icons.lock_open_rounded : Icons.shield_outlined,
-                size: 13,
-                color: danger ? scheme.error : scheme.onSurfaceVariant,
-              ),
+              Icon(_iconFor(mode), size: 13, color: tint),
               const SizedBox(width: 4),
               Text(
                 mode.label,
                 style: theme.textTheme.labelSmall?.copyWith(
-                  color: danger ? scheme.error : scheme.onSurfaceVariant,
-                  fontWeight: danger ? FontWeight.w700 : null,
+                  color: tint,
+                  fontWeight: (danger || planning) ? FontWeight.w700 : null,
                 ),
               ),
-              Icon(
-                Icons.arrow_drop_up_rounded,
-                size: 15,
-                color: danger ? scheme.error : scheme.onSurfaceVariant,
-              ),
+              Icon(Icons.arrow_drop_up_rounded, size: 15, color: tint),
             ],
           ),
         ),
       ),
     );
   }
+
+  static IconData _iconFor(PermissionMode mode) => switch (mode) {
+    PermissionMode.bypass => Icons.lock_open_rounded,
+    PermissionMode.plan => Icons.edit_off_outlined,
+    PermissionMode.ask || PermissionMode.acceptEdits => Icons.shield_outlined,
+  };
 
   Future<void> _open(
     BuildContext context,
@@ -71,27 +75,32 @@ class PermissionModeChip extends ConsumerWidget {
   ) async {
     final picked = await showModalBottomSheet<PermissionMode>(
       context: context,
+      isScrollControlled: true,
       showDragHandle: true,
       builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            for (final m in PermissionMode.values)
-              ListTile(
-                leading: Icon(
-                  m == PermissionMode.bypass
-                      ? Icons.lock_open_rounded
-                      : Icons.shield_outlined,
-                  color: m == PermissionMode.bypass
-                      ? Theme.of(ctx).colorScheme.error
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final m in PermissionMode.values)
+                ListTile(
+                  leading: Icon(
+                    _iconFor(m),
+                    color: m == PermissionMode.bypass
+                        ? Theme.of(ctx).colorScheme.error
+                        : m == PermissionMode.plan
+                        ? Theme.of(ctx).colorScheme.primary
+                        : null,
+                  ),
+                  title: Text(m.label),
+                  subtitle: Text(m.blurb),
+                  trailing: m == current
+                      ? const Icon(Icons.check_rounded)
                       : null,
+                  onTap: () => Navigator.of(ctx).pop(m),
                 ),
-                title: Text(m.label),
-                subtitle: Text(m.blurb),
-                trailing: m == current ? const Icon(Icons.check_rounded) : null,
-                onTap: () => Navigator.of(ctx).pop(m),
-              ),
-          ],
+            ],
+          ),
         ),
       ),
     );

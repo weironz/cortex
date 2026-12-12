@@ -49,7 +49,7 @@ use axum::{Json, Router};
 use crate::state::AgentState;
 
 use self::agents::{agent_tunnel, heartbeat, list_agents};
-use self::chat::{attach_run, chat};
+use self::chat::{attach_run, chat, list_runs};
 use self::computer_principal::computer_use_principal;
 use self::confirmations::confirmations;
 use self::delegate::{delegate, revoke_delegation};
@@ -395,6 +395,11 @@ protected_routes! {
     // 放这里而不是 `pending_cutover_routes`：那张单子**只允许变短**
     // （`the_cutover_list_never_grows` 会当场变红，而它抓住了这次），
     // 而这条是新加的，本来就该落在受保护侧。
+    // ── 跨设备运行中会话列表与单会话重挂/停止 ──
+    //
+    // `GET /runs` 汇总当前账号名下所有活跃云端沙箱与已连线本机 agent 上正在跑的轮次；
+    // 路由名与 `cortex-local` 保持逐字一致，客户端无需区分后端形态。
+    "/runs" [GET] => get(list_runs),
     "/runs/{session_id}" [GET, DELETE] => get(attach_run).delete(attach_run),
 }
 

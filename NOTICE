@@ -181,14 +181,3 @@ cua-driver-core/src/daemon.rs 与 cua-driver/src/cli.rs。
 Copyright (c) 2025 Cua AI, Inc.，MIT；完整许可见 third_party/cua/LICENSE.md。
 适配为 Tokio named-pipe client，在实际发送请求的同一个句柄上检查内核 server
 PID 及原 Job membership；新增帧大小限制、取消边界与发送前 admission 检查。
-
-SQLite Windows WAL 恢复 backport
---------------------------------
-third_party/libsqlite3-sys 收录 libsqlite3-sys 0.37.0 的 Rust 绑定与 SQLite 3.51.3。
-Rust 绑定为 MIT，完整版权与许可见该目录 LICENSE；SQLite amalgamation 保留原
-public-domain blessing。SQLite Windows SHM 恢复修改取自官方 check-in
-7c103a0b7d509dce58aa87518e13213451e5f70938ff08aa55accd645e3b2ff3：
-https://sqlite.org/src/info/7c103a0b7d509dce58aa87518e13213451e5f70938ff08aa55accd645e3b2ff3
-保留 winZeroSharedMemory 与 winLockSharedMemory 的上游实现，未改 Rust API。
-原 crate 校验和、原版/修复 C 源码哈希见 CORTEX-PROVENANCE.json。
-目录存在不表示产物启用；实际依赖以 Cargo 解析结果、构建记录及 SBOM 为准。

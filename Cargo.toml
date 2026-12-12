@@ -159,10 +159,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive", "env"] }
 dotenvy = "0.15"
 
-[patch.crates-io]
-# SQLite 官方 Windows WAL/SHM 恢复修复；保留 SQLx 0.9 所需的 0.37 API。
-libsqlite3-sys = { path = "third_party/libsqlite3-sys" }
-
 [profile.release]
 lto = "thin"
 codegen-units = 1

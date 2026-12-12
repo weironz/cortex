@@ -382,15 +382,7 @@ arm64 **二进制**照发 —— 那是原生 runner 编的，而且冒烟跑过
 
 ## 发布之前必须已经做完的
 
-按重要性排：
-
-1. **恢复演练**：`just drill`。没演练过的备份等于没有备份
-   > ⚠️ **本机跑通不算。** 0.1.10 发版时这一条只在开发机上跑过，生产上
-   > `/data/cortex/backup` 是空的 —— 也就是那次发版的前提条件其实没满足。
-   > 而且节点上备份目录与 docker root 同在 `/dev/vdb`，那块盘挂了两边一起走。
-2. **告警自测**：`just notify-test`。备份坏了要有人知道
-   > ⚠️ 生产 `.env` 里出口是 **0 个**，这一条至今没有真的满足过。
-3. ~~**检索回归门**~~：**不在这个仓库里**。题集与 `cortex-evals` 跟着记忆那一半
-   去了 [Cormex](https://github.com/weironz/cormex)，`just evals-gate` 这条 recipe
-   也一并删了。检索质量仍然可以在没人察觉的情况下退化（编译过、测试过、
-   接口没变），但守它的门要在那边跑 —— **发 Cormex 的版之前做，不是发这一侧的版**
+1. **本地全量校验**：`just ci` 绿（含 `cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`flutter analyze`、Rust/Flutter 单测与仓库校验闸），并先在本机拉起验证核心链路。
+2. **节点状态与配置核对**：非敏感配置统一改 `ansible/group_vars/cortex_nodes.yml`（`check-compose-env.sh` 守四环一致）；节点凭据由 `/data/cortex/.env.secrets` 独立维护。
+3. ~~**仓库内备份恢复演练 / 告警自测**~~：内置 `cortex-backup`、`just drill`、`just notify-test` 已于 2026-12-13 下线移除，不再作为发版前置项。
+4. ~~**检索回归门**~~：**不在这个仓库里**。题集与 `cortex-evals` 跟着记忆那一半去了 [Cormex](https://github.com/weironz/cormex)，`just evals-gate` 已一并删除。

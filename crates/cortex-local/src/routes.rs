@@ -1301,17 +1301,34 @@ async fn stop_run(State(st): State<LocalState>, Path(session_id): Path<String>) 
     }
 }
 
-/// `GET /runs` —— 这个进程上还在跑的那些轮次。
-async fn list_runs(State(st): State<LocalState>) -> Response {
+#[derive(Debug, Default, serde::Deserialize)]
+struct ListRunsQuery {
+    /// 由 `agentd` 扇出查询本机 / 容器时携带，避免本机再反过来调 `agentd /runs` 造成循环。
+    #[serde(default)]
+    local_only: bool,
+}
+
+/// `GET /runs` —— 这个进程（以及桌面端连着的远端跨设备）还在跑的那些轮次。
+async fn list_runs(State(st): State<LocalState>, Query(q): Query<ListRunsQuery>) -> Response {
     let (namespace, credential) = match st.remote.owner_snapshot().await {
         Ok(values) => values,
         Err(error) => return cortex_error_response(error),
     };
-    let runs = st
+    let mut runs = st
         .engine
         .runs
         .running_for(&namespace, credential.principal_epoch())
         .await;
+    // 桌面端面向本机 UI 时合并远端跨设备运行中会话；容器内或显式 `?local_only=1`
+    //（由 agentd 经隧道/内网扇出）绝不向外扇出，避免递归。
+    if !q.local_only && !st.engine.exec_env.is_container() {
+        let remote_runs = st.remote.list_runs_with(&credential).await;
+        for item in remote_runs {
+            if !runs.iter().any(|r| r.session_id == item.session_id) {
+                runs.push(item);
+            }
+        }
+    }
     if let Err(error) = st
         .remote
         .with_owner_snapshot(&namespace, &credential, || ())

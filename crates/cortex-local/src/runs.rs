@@ -647,7 +647,7 @@ impl Runs {
 }
 
 /// `GET /runs` 里的一条。
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RunSummary {
     pub session_id: String,
     /// RFC3339。界面拿它算「已经跑了多久」。
