@@ -10,6 +10,31 @@ HTTP / SSE 契约与数据库 schema 都还会不兼容地变** —— 见下面
 
 ---
 
+## [0.1.46] - 2026-12-13
+
+Plan 只读规划模式、跨设备运行中会话列表、云端沙箱 gVisor 一期能力、Windows Computer Use 代码硬化与工程精简。
+
+### 新增
+
+- **Plan 只读规划模式**：新增 `PermissionMode::Plan`（`plan`），`ApprovalPolicy::read_only()` + `Gate::Deny` 硬拦截所有写文件、命令执行与外部写操作且不弹确认框；`Turn` 自动将发给模型的工具目录裁减至 `Risk::Safe` 并同步注入只读规划系统提示词。打通 Rust、CLI（`--permission-mode plan`）与 Flutter UI，并在输入框上方提供一键「切回逐条确认 / 切到自动改文件」提示条（`PlanModeBanner`）。
+- **跨设备「运行中会话」列表**：`cortex-agentd` 受保护路由新增 `GET /runs`（并发扇出该账号活跃云端沙箱与已连线反向隧道机器的 `GET /runs?local_only=1`，2 秒单节点超时、跳过不可达节点、去重且不冷启动容器）；桌面端 `cortex-local` 合并远端运行列表；Flutter `loadSessions()` 自动同步至 `ChatState.unfinished`。
+- **云端沙箱 Docker + gVisor（`runsc`）一期代码**：新增受信任启动变量 `CORTEX_SANDBOX_RUNTIME` 与 `CORTEX_SANDBOX_SETUP_RUNTIME`（默认关闭，保持 `runc` 不变），启动期 `preflight` 强校验 daemon 已注册目标 runtime（绝不静默降级回 `runc`），`spec_hash_for_runtime` 隔离缓存镜像 tag，`ensure` 检测 `runc ↔ runsc` 双向切换自动重建容器，并同步接入 compose 与 Ansible 四环配置。
+
+### 改进
+
+- **Windows Computer Use 代码硬化**：宿主侧落地 Cua 静默边界安全换代（`QuietRotationGate`、`FRAME_GENERATION` 作废旧帧/引用、原 Job 排空与句柄释放），确认预览（8192 字符上限）与派发侧实测 `frame_id` / `actions` 强绑定并直通审计 `trace_preview_hash`。
+- **`Remote::llm_stream` 首响应头超时**：给 `.send()` 增加默认 120 秒上限（`CORTEX_LLM_HEADER_TIMEOUT_SECS` 可调），拿到响应头后仍不限制 SSE 流本体，防止对端黑洞导致轮次无限期挂起。
+- **跨会话 `background_run` 后台回收**：单会话已结束任务限制保留 16 条并按 30 分钟 TTL 淘汰 64 KiB 输出缓冲；跨会话 `BackgroundBooks` 对 2 小时无访问的运行中任务自动中止回收，限制最多 8 个会话同时持活跃后台任务（按 LRU 淘汰最旧会话），并在 `cortex-local` 退出前兜底回收全部剩余子进程。
+- **路由认证收口**：清空并移除 `cortex-agentd` 历史过渡清单 `pending_cutover_routes()`，剩余 7 条对话与沙箱路由全部迁入 `protected_routes!` 走统一 `auth::require` 中间件认证。
+- **依赖替换与仓库精简**：升级至上游 `sqlx 0.9.1` + `libsqlite3-sys 0.40.0`（内嵌 SQLite 3.54.1，含官方 Windows WAL/SHM 修复），通过全部 58 项账本回归测试后移除 10.5 MB 的 `third_party/libsqlite3-sys/` vendored 目录；移除已下线的 `cortex-backup` 容器与备份脚本（生产发布矩阵收敛为 4 个镜像）。
+
+### 变更与说明
+
+- 本仓库聚焦通用 AI Agent 本体，正式删除「重新接通长期记忆（Cormex）」需求，并归档不再排期的内置 LSP、ASR 语音、移动端与 Cloud Hypervisor 路线。
+- Windows 安装包本版经维护者授权继续以未签名形式发布（默认签名发布门禁未改），安装时 Windows SmartScreen 仍可能提示未知发布者，请配合 `SHA256SUMS` 核验。
+
+---
+
 ## [0.1.45] - 2026-11-10
 
 受控 Computer Use、本机权限语义和手动发布链路更新。
