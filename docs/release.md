@@ -197,7 +197,7 @@ just workflow-release vX.Y.Z --dry-run       # 只校验 tag/工作区并打印�
 | `preflight` | 解析 tag、跑前置闸门。**其它作业全部 needs 它** |
 | `build` | 裸二进制。**自 0.1.2 起只有 Windows**，包含 cortexd + CLI + `cortex-local` |
 | `desktop` | Windows 桌面安装程序（Inno Setup）。入口与安装器都做 Authenticode 签名与时间戳；证书缺失时作业失败。**只有 Windows** —— macOS 的 Gatekeeper 是硬拒绝，不是警告 |
-| `image` ×5 | `cortex-agentd`、`cortex-web`、`cortex-sandbox`、`cortex-egress-proxy`、`cortex-backup`，各推 Docker Hub 与阿里云 ACR。**推完必须真的启动一次** |
+| `image` ×4 | `cortex-agentd`、`cortex-web`、`cortex-sandbox`、`cortex-egress-proxy`，各推 Docker Hub 与阿里云 ACR。**推完必须真的启动一次** |
 | `release` | 汇总 `SHA256SUMS`、清点产物是否齐、从 CHANGELOG 取这一版的段落、**直接发布** |
 | `deploy` | **调 `deploy.yml` 把这一版放到生产**，然后验五条硬断言（见下） |
 
@@ -256,8 +256,8 @@ GitHub Release。需要一条龙时显式追加 `--deploy`，避免“只是补�
 
 2026-10-30 的 18 PASS / 2 SKIP 是历史 `harness_only` 结果；旧指纹的 60 秒
 和四小时 soak 也不能用于 0.1.45 最终源码。最终重跑完成前，当前工作区不能
-作为 Computer Use GA 发布。发布镜像仍是 **5 个**：`cortex-agentd`、
-`cortex-web`、`cortex-sandbox`、`cortex-egress-proxy`、`cortex-backup`。
+作为 Computer Use GA 发布。发布镜像为 **4 个**：`cortex-agentd`、
+`cortex-web`、`cortex-sandbox`、`cortex-egress-proxy`（`cortex-backup` 已下线移除）。
 
 ---
 

@@ -16,6 +16,15 @@
 
 ## 还剩什么 —— 一眼看完
 
+> 2026-12-13 已落地两项 Windows Computer Use 代码硬化（`95df4ba`）：① 宿主侧 Cua
+> 静默边界安全换代（`QuietRotationGate` 核对输入空闲与无 Unknown 隔离、在途 RPC 屏障、
+> `FRAME_GENERATION` 作废旧 frame/ref、原 Job 排空证明并释放句柄/清理 `RUNTIMES`、
+> 推进 generation）；② 确认预览（8192 字符上限）与派发侧实测 `frame_id`/`actions`
+> 强绑定并直通审计 `trace_preview_hash`（勾选 [06-production-gates.md](computer-use/06-production-gates.md)
+> 对应项）。`cortex-local` 700 项单测、全仓 `clippy -D warnings` 与 `check-unwrap.py`
+> 通过；未在真机重跑 4 小时 soak，代码签名、第二主机与真人审批等外部验收门仍保留未验收。
+> 同日已移除仓库及生产节点的备份服务（`cortex-backup` 与 PG WAL 归档，见 `40c770f`）。
+>
 > 2026-11-10 Computer Use 本次收尾按用户要求继续本机常规 CI/短冒烟，
 > 不再安排长测，第二台 Windows 验收暂缓。两项保留未验收，不作为本次本机工作的阻塞。
 > SQLite Windows backport 已整合，完整本地 CI Rust 2134 / Flutter 1113、真实 HTTP/Cua

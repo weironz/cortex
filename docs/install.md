@@ -59,7 +59,7 @@
 |---|---|---|
 | `cortex-desktop-v<版本>-x86_64-pc-windows-msvc-setup.exe` | 桌面端 GUI **+ `cortex-local`** | 绝大多数人 |
 | `cortex-v<版本>-x86_64-pc-windows-msvc.zip` | `cortex`（CLI）、`cortex-local`、`cortex-agentd` | 要 CLI 或要自己起服务端的 |
-| docker 镜像 ×5 | `cortex-agentd` / `cortex-web` / `cortex-sandbox` / `cortex-egress-proxy` / `cortex-backup` | 自托管服务端的 |
+| docker 镜像 ×4 | `cortex-agentd` / `cortex-web` / `cortex-sandbox` / `cortex-egress-proxy` | 自托管服务端的 |
 | `SHA256SUMS` | 上面每一份的校验和 | 所有人。正式 Windows 安装包另有 Authenticode 签名；校验和与签名都要验证 |
 
 **两个 zip 的名字很像，装的东西完全不重叠**：带 `desktop` 的是 GUI，

@@ -1,6 +1,6 @@
 # Cortex Computer Use 当前实现与生产化方案
 
-> 源码核对：2026-11-10
+> 源码核对：2026-12-13
 >
 > 01～06 保留最初的调研、目标架构与阶段计划；当前实现以本文和
 > [16-production-hardening-2026-11-02.md](16-production-hardening-2026-11-02.md)
@@ -10,6 +10,21 @@
 
 ## 当前结论
 
+> 2026-12-13 已完成两项代码硬化（`95df4ba`，`cortex-local` 700 项单测与全仓
+> `clippy -D warnings` 通过）：
+> 1. **Cua 静默边界安全换代**：在 `computer_input` / `computer_cua_runtime` / `computer`
+>    落地 `QuietRotationGate`、在途 RPC 屏障、`FRAME_GENERATION` 旧 frame 作废、
+>    原 Job 排空证明与句柄/`RUNTIMES` 清理，默认在轮次干净收尾且累计达阈值时尝试换代
+>    （`CORTEX_CUA_ROTATE_AFTER_CALLS`，默认 256）；存在在途调用或未决 Unknown 隔离时
+>    拒绝换代，不绕过用户两步恢复。同时复核上游 `cua-driver-rs-v0.73.7`（2026-12-08），
+>    Windows UIA 裸指针所有权路径仍未改为 RAII，继续保留官方签名 0.38.0 pin。
+> 2. **确认预览与派发强绑定**：`DispatchCorrelation` 在审批登记与派发点双向核验
+>    有界确认预览（`PREVIEW_MAX_CHARS = 8192`）、`frame_id` 与规范化 `actions` 摘要，
+>    并把审批阶段签出的进程内私密 `trace_preview_hash` 直接送进审计 trace
+>    （[06-production-gates.md](06-production-gates.md) 对应项已勾选）。
+> 上述改动仅由单元测试与静态检查验证，不代替最新源码上的真机 E2E、4 小时 soak、
+> 代码签名、第二主机或真人审批验收。
+>
 > 2026-11-10 云端生产已更新至 0.1.45，API/Web、数据库、运行镜像身份与未授权
 > principal 拒绝检查通过，来源标签 `v0.1.45` / `903a0c7`。
 > Windows 临时未签名版也已按维护者授权发布，见
