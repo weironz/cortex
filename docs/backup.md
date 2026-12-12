@@ -128,9 +128,11 @@ blob 的 key 就是内容的 SHA-256：内容不可变、永不覆盖。rustic �
 （见 [`deploy/.env.example`](../deploy/.env.example) 的 B 节）：
 
 ```
-OSS_BUCKET=cortex-backups
-OSS_ENDPOINT=https://oss-cn-hangzhou.aliyuncs.com
-OSS_REGION=oss-cn-hangzhou
+OSS_BUCKET=cortex-backup-cloudcele
+# 同地域阿里云 ECS 必须填内网端点（-internal），避免 rustic check/prune 读回产生公网下行流量费；
+# 跨云或非阿里云机器再改公网地址 https://oss-cn-shenzhen.aliyuncs.com
+OSS_ENDPOINT=https://oss-cn-shenzhen-internal.aliyuncs.com
+OSS_REGION=oss-cn-shenzhen
 OSS_ROOT=cortex
 OSS_ACCESS_KEY_ID=…
 OSS_SECRET_ACCESS_KEY=…
