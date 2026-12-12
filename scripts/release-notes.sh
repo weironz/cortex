@@ -79,7 +79,7 @@ awk -v ver="${VERSION}" '
     echo "本版镜像同时发布到 Docker Hub 与阿里云 ACR："
     echo
     echo '```text'
-    for image in cortex-agentd cortex-web cortex-sandbox cortex-egress-proxy cortex-backup; do
+    for image in cortex-agentd cortex-web cortex-sandbox cortex-egress-proxy; do
         echo "willdockerhub/${image}:${TAG}"
         echo "registry.cn-shenzhen.aliyuncs.com/willspace/${image}:${TAG}"
     done

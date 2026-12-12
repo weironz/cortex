@@ -202,10 +202,9 @@ cortex-agentd scripts/docker/Dockerfile.agentd
 cortex-web scripts/docker/Dockerfile.web
 cortex-sandbox scripts/docker/Dockerfile.sandbox
 cortex-egress-proxy scripts/docker/Dockerfile.egress
-cortex-backup scripts/docker/Dockerfile.backup
 EOF
 else
-    warn "--skip-images：本次不会产出 release.yml 的五个镜像"
+    warn "--skip-images：本次不会产出 release.yml 的四个镜像"
 fi
 
 bash scripts/release-checksums.sh --dist dist --version "${VERSION}"

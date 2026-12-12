@@ -121,9 +121,6 @@ cortex_egress_mem_limit: 128m
 agentd_log: cortex_agentd=info,warn
 cortex_egress_log: cortex_egress_proxy=info,warn
 
-# ── 备份 ──────────────────────────────────────────────────
-cortex_backup_dir: /data/cortex/backup
-
 # ══════════════════════════════════════════════════════════
 #  部署行为
 # ══════════════════════════════════════════════════════════
@@ -143,28 +140,6 @@ deploy_services:
 # 沙箱开着时追加（profile 没激活时 compose 根本不认识 egress）
 deploy_services_sandbox:
   - egress
-# 异地备份开着时追加（同上：profile 没激活时 compose 不认识 backup）
-deploy_services_backup:
-  - backup
-
-# 异地备份开不开。**默认关** —— 没配 OSS 凭据的部署拉起它只会每天失败
-# 一次，而那种噪音会让人学会忽略备份告警。
-# 打开之前先把 .env.secrets 里那五个 OSS_* / CORTEX_BACKUP_PASSWORD 填好。
-# 2026-08-25 打开。桶 cortex-backup-cloudcele（深圳），凭据在节点的
-# .env.secrets 里（ansible 从不碰它）。取舍见 docs/backup.md。
-cortex_backup_enabled: true
-
-# 容器里 postgres 的 uid。备份根按它 chown —— 见 provision.yml 那段 ⚠️。
-# 70 = alpine 版 postgres 镜像；Debian 版是 999。换底座就要改这里，
-# 而改漏的症状是「归档一次都没成功过，且没有任何告警」。
-cortex_pg_uid: 70
-backup_hour: 3
-keep_daily: 7
-keep_weekly: 4
-keep_monthly: 6
-cortex_backup_check_dow: 7
-cortex_backup_cpu_limit: "0.75"
-cortex_backup_mem_limit: 512M
 
 # 明确说明「不归这次部署管」的服务。加进来要写清为什么。
 deploy_unmanaged: []

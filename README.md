@@ -203,8 +203,7 @@ app/                 Flutter（桌面 + Web 一套代码）
 | [cloud-sandbox-agent-research-2026-10-23.md](docs/cloud-sandbox-agent-research-2026-10-23.md) | 云端沙箱 agent 的候选架构、运行位置、恢复语义与官方资料调研 |
 | [cloud-sandbox-runtime-selection-2026-10-23.md](docs/cloud-sandbox-runtime-selection-2026-10-23.md) | Docker + gVisor 一期与 Cloud Hypervisor 二期方案、验收和回滚边界 |
 | [install.md](docs/install.md) | 拿到产物之后怎么装 |
-| [operations.md](docs/operations.md) | 怎么部署、**本机**备份与恢复演练（含实测 RPO/RTO） |
-| [backup.md](docs/backup.md) | **异地**备份：rustic 备 PG、rclone 备 RustFS → 阿里云 OSS |
+| [operations.md](docs/operations.md) | 怎么部署与运维（备份功能已下线，文档内相关章节为历史记录） |
 | [deploy.md](docs/deploy.md) | 怎么把某个版本放到生产节点上 |
 | [cd-architecture.md](docs/cd-architecture.md) | **持续交付这条流水线是怎么设计的** —— 每条规则背后那次事故。别的项目可以照着搬 |
 | [references.md](docs/references.md) | 同类项目调研与许可证边界 |

@@ -1036,7 +1036,7 @@ PowerShell，Linux/macOS 是系统 shell），起在你自己的机器上。每�
 从未演练）也一起被跳过去。改成中性陈述。
 
 备份容器里那个可选的「死人开关」一并去掉了。为什么不要它、代价是什么、
-哪天该加回来，都写在 [docs/backup.md](docs/backup.md)。
+哪天该加回来，都写在原 `docs/backup.md`。
 
 ## [0.1.22] - 2026-08-25
 
@@ -1065,7 +1065,7 @@ PowerShell，Linux/macOS 是系统 shell），起在你自己的机器上。每�
 - **数据库**走 `rustic`（加密、去重、按天/周/月保留）
 - **附件与生成图**走 `rclone`（S3 到 S3，**只增不减**）
 
-默认不开。要开的话见 [docs/backup.md](docs/backup.md)：建一个桶、建一把
+默认不开。要开的话见原 `docs/backup.md`：建一个桶、建一把
 只授这个桶的 key、把凭据写进节点的 `.env.secrets`，然后打开开关。
 
 两个细节值得说：

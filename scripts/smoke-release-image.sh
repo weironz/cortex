@@ -50,23 +50,6 @@ case "${kind}" in
         [ "${ready}" = 1 ] \
             || { docker logs "${cid}" >&2; echo "egress 没有开始监听" >&2; exit 1; }
         ;;
-    cortex-backup)
-        docker run --rm --entrypoint /bin/sh "${IMAGE}" -c '
-          set -e
-          rustic --version
-          env -u RCLONE_VERSION rclone --version | head -1
-          pg_basebackup --version
-          pg_dump --version
-          pg_verifybackup --version
-          pg_basebackup --version | grep -q "PostgreSQL) 17\." \
-            || { echo "pg 客户端不是 17.x，与生产库对不上" >&2; exit 1; }
-          for f in daemon.sh run.sh render-config.sh; do
-            test -x "/opt/cortex-backup/$f" || { echo "缺 $f" >&2; exit 1; }
-          done
-          test "$(id -un)" = postgres \
-            || { echo "默认用户不是 postgres" >&2; exit 1; }
-        '
-        ;;
     cortex-web)
         cid="$(docker run -d -p 127.0.0.1::80 "${IMAGE}")"
         address="$(docker port "${cid}" 80/tcp | head -n1)"

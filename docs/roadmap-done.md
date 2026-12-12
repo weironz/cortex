@@ -125,7 +125,7 @@ MCP server、它们今天快不快」—— 2026-08-28 它就这么红过一次�
 
 异地备份容器（rustic 备 PG、rclone 备 RustFS → 阿里云 OSS）在生产上跑通，
 六条腿全绿。经过与踩到的坑搬去了 [roadmap-done.md](roadmap-done.md)，
-配置与恢复步骤在 [backup.md](backup.md)。
+配置与恢复步骤在原 `docs/backup.md`（备份功能已下线移除）。
 
 **生产上的恢复演练也跑过了**（2026-08-25，`PASS`）：
 
@@ -421,7 +421,7 @@ hyper 的 `OnUpgrade`，一律 426，于是三条断言全绿而什么都没测�
 ## 2026-08-25 · 异地备份：从零到在生产上跑起来
 
 rustic 备 Postgres、rclone 备 RustFS，都推到阿里云 OSS。一个 compose
-`backup` 容器，默认不启用。设计与恢复步骤见 [backup.md](backup.md)。
+`backup` 容器，默认不启用。设计与恢复步骤见原 `docs/backup.md`（备份功能已下线移除）。
 
 形状取自 [mica](https://github.com/weironz/mica/blob/main/docs/backup.md)，
 **但 PG 那一侧改了**：它只备 `pg_dump`（自己的文档写着 "dump-based DR,
@@ -445,7 +445,7 @@ blobs 照搬：`rclone copy`，S3→S3，不经 rustic（key 就是内容的 SHA
 
 ### 两个明知代价、仍然这么定的取舍
 
-写在 [backup.md](backup.md) 里，**别当成疏漏补上**：key 是账号级的（不是
+写在原 `docs/backup.md` 里，**别当成疏漏补上**：key 是账号级的（不是
 只授一个桶的 RAM 子账号）、桶与节点同城（没有地理隔离）。两条各有代价、
 各有接受的理由、各写了「哪天该翻回来」。
 
