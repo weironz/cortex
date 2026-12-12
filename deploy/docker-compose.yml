@@ -240,6 +240,11 @@ services:
       # preflight 拉不到镜像就拒绝启动，于是整个 agent 服务起不来。
       # 指回上一个可用的 tag 就能先恢复服务。
       CORTEX_SANDBOX_IMAGE: ${CORTEX_SANDBOX_IMAGE:-${CORTEX_REGISTRY:-registry.cn-shenzhen.aliyuncs.com/willspace}/cortex-sandbox:${CORTEX_VERSION}}
+      # 云端沙箱 Docker runtime（例如 gVisor `runsc`）。留空 = 默认 `runc`。
+      # 显式启用时 agentd 启动 preflight 会校验 daemon 已注册该 runtime，绝不静默降级回 runc。
+      CORTEX_SANDBOX_RUNTIME: ${CORTEX_SANDBOX_RUNTIME:-}
+      # setup/commit 临时容器 runtime（例如 `runsc-commit`）。留空时继承 CORTEX_SANDBOX_RUNTIME。
+      CORTEX_SANDBOX_SETUP_RUNTIME: ${CORTEX_SANDBOX_SETUP_RUNTIME:-}
       CORTEX_SANDBOX_ENABLED: ${CORTEX_SANDBOX_ENABLED:-0}
       # Cortex 自己的库。与上面那两条记忆服务的地址**没有关系** ——
       # 那边是「问它记忆」，这边是「我自己的会话存哪」。

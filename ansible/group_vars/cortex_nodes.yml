@@ -105,6 +105,10 @@ cortex_sandbox_enabled: true
 # 写错的表现是 agentd `client error (Connect)` 然后 restart 循环，
 # 而那条错误读起来像「docker 没起来」
 cortex_docker_gid: 126
+# 云端沙箱 Docker runtime（留空 = 默认 runc；切 gVisor 时填 runsc，并先在宿主安装注册 runsc）
+cortex_sandbox_runtime: ""
+# setup/commit 临时容器 runtime（留空时继承 cortex_sandbox_runtime，例如 runsc-commit）
+cortex_sandbox_setup_runtime: ""
 cortex_egress_allow: "*"
 cortex_egress_deny: ""
 

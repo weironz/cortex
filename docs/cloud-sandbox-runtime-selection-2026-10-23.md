@@ -1,6 +1,6 @@
 # 云端沙箱运行时升级：选型重评与 Docker + gVisor 定案
 
-日期：2026-10-23（初稿）；**2026-12-13 重评定案**。性质：架构选型与实施规格文档，尚未修改生产配置或实现后端。
+日期：2026-10-23（初稿）；**2026-12-13 重评定案并落地一期代码与四环部署配置**（默认关闭，保持 `runc` 不变，待独立 Linux 宿主跑完 `runsc` 验收矩阵后灰度切换）。
 
 ## 2026-12-13 重评结论（选定单一方向）
 
@@ -128,7 +128,7 @@
 
 ## 执行顺序（Docker + gVisor）
 
-1. 固化宿主前置（`runsc` / `runsc-commit` 安装、版本固定与 `systrap` 平台验证）、配置变量和启动期 runtime 探测诊断。
-2. 实现 `DockerRunner` 的 `runtime` 字段、`spec_hash` / 镜像缓存键维度及 `setup/commit` 独立 runtime 路径。
-3. 在独立 Linux 宿主完成兼容性、安全边界（公网/私网/metadata/跨 scope）与回滚到 `runc` 验收矩阵。
-4. 通过特性开关灰度启用 `runsc`，记录冷/热启动、内存占用、失败率与回滚数据后再决定是否默认开启。
+1. ~~固化配置变量（`CORTEX_SANDBOX_RUNTIME` / `CORTEX_SANDBOX_SETUP_RUNTIME`）、启动期 daemon runtime 探测诊断（未注册直接拒绝启动，绝不静默降回 `runc`）与 compose/ansible 四环配置~~ —— **✅ 2026-12-13 已落地**。
+2. ~~实现 `DockerRunner` 的 `runtime` / `setup_runtime` 字段、`cortex.sandbox.runtime` 标签、`spec_hash_for_runtime` 镜像缓存键维度、`setup_spec` 独立 runtime 路径以及 `ensure` 容器 runtime 匹配重建~~ —— **✅ 2026-12-13 已落地**。
+3. 在独立 Linux 宿主安装并注册 `runsc` / `runsc-commit`（固定版本 + `systrap` 平台验证），完成兼容性、安全边界（公网/私网/metadata/跨 scope）与回滚到 `runc` 验收矩阵。
+4. 通过 `ansible/group_vars/cortex_nodes.yml` 开关灰度启用 `runsc`，记录冷/热启动、内存占用、失败率与回滚数据后再决定是否默认开启。

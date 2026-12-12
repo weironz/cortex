@@ -1110,4 +1110,4 @@ egress-proxy 换 scratch 之后也真机验过：沙箱容器经它访问放行�
 |---|---|---|
 | **单机自托管无高可用** | 维护或故障恢复期间服务中断 | 需要 HA 时上流复制与多副本，当前规模不做 |
 | **仓库内不再维护备份链路** | `cortex-backup`、PG WAL 归档与本机恢复演练脚本已于 2026-12-13 移除 | 如需数据容灾，请直接使用宿主机/云厂商磁盘快照或托管 Postgres 备份 |
-| **云端沙箱内核强隔离待切换** | 当前生产 ECS 为 Docker `runc` 软硬边界，尚未切到 gVisor `runsc` | 技术方向已于 2026-12-13 定案为 Docker + gVisor（见 [cloud-sandbox-runtime-selection-2026-10-23.md](cloud-sandbox-runtime-selection-2026-10-23.md)），按需实施 |
+| **云端沙箱内核强隔离待真机切换** | 当前生产 ECS 默认仍跑 Docker `runc`；gVisor（`runsc`）一期代码与配置开关已落地 | 在独立 Linux 宿主安装 `runsc` 跑完验收矩阵后，在 `ansible/group_vars/cortex_nodes.yml` 开启 `cortex_sandbox_runtime: "runsc"`（见 [cloud-sandbox-runtime-selection-2026-10-23.md](cloud-sandbox-runtime-selection-2026-10-23.md)） |

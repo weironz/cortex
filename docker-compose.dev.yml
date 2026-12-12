@@ -131,6 +131,9 @@ services:
       # 下没有任何办法改地址，而症状是沙箱起来了但回调打不通。
       CORTEX_SANDBOX_RELAY: ${CORTEX_SANDBOX_RELAY:-}
       CORTEX_SANDBOX_SAME_NETWORK: "1"
+      # 可选受信任沙箱 Docker runtime（例如 gVisor `runsc`）。留空 = 默认 `runc`。
+      CORTEX_SANDBOX_RUNTIME: ${CORTEX_SANDBOX_RUNTIME:-}
+      CORTEX_SANDBOX_SETUP_RUNTIME: ${CORTEX_SANDBOX_SETUP_RUNTIME:-}
       # Cortex 自己的库。服务名直连 —— 与上面那个记忆服务的地址无关
       CORTEX_DATABASE_URL: >-
         postgres://${CORTEX_PG_USER:-cortex}:${CORTEX_PG_PASSWORD:-cortex}@cortexdb:5432/${CORTEX_PG_DB:-cortex}

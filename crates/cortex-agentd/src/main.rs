@@ -302,7 +302,11 @@ async fn main() -> anyhow::Result<()> {
     let runner = runner::DockerRunner::connect(&callback, same_network, &args.relay)
         .context("连不上 docker")?;
     runner.preflight().await.context("docker 预检没过")?;
-    tracing::info!(callback = %callback, "docker 就绪");
+    tracing::info!(
+        callback = %callback,
+        runtime = runner.runtime_name().unwrap_or("default(runc)"),
+        "docker 就绪"
+    );
 
     // 反代进容器的客户端。**刻意不设全局超时** —— 一轮对话想几分钟是常态。
     let http = sandbox_proxy::client().context("建反代客户端失败")?;

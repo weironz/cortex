@@ -25,7 +25,7 @@
 > - **备份系统下线**（`40c770f`）：移除仓库及生产节点 `cortex-backup` 与 PG WAL 归档，同步清理安装/运维/发布文档残留文字。
 > - **`Remote::llm_stream` 首响应头超时**：给 `.send()` 增加默认 120s 上限（`CORTEX_LLM_HEADER_TIMEOUT_SECS`），拿到头后不限制 SSE 流本体，补齐本地 TCP 确定性单测。
 > - **上游依赖替换**：`sqlx` 升至 `0.9.1`、`libsqlite3-sys` 升至 `0.40.0`（SQLite 3.54.1），完整通过 Windows SHM 恢复回归，删除约 10.5 MB 的 `third_party/libsqlite3-sys/` vendored 补丁目录。
-> - **云端沙箱运行时升级重评定案**：明确选定 **Docker + gVisor（`runsc`，`systrap`）** 为唯一升级目标方向，否决归档 Cloud Hypervisor 路线（见 [cloud-sandbox-runtime-selection-2026-10-23.md](cloud-sandbox-runtime-selection-2026-10-23.md)）。
+> - **云端沙箱运行时升级（Docker + gVisor 一期代码落地）**：重评定案 **Docker + gVisor（`runsc`，`systrap`）** 为唯一方向并否决归档 Cloud Hypervisor；已完成受信任 `CORTEX_SANDBOX_RUNTIME` / `CORTEX_SANDBOX_SETUP_RUNTIME` 解析校验、启动 `preflight` daemon runtime 强探测（绝不静默降回 `runc`）、`spec_hash_for_runtime` 缓存键隔离、`ensure` runtime 切换重建及 compose/ansible 四环配置（默认关闭，待独立 Linux 宿主跑 `runsc` 验收矩阵，见 [cloud-sandbox-runtime-selection-2026-10-23.md](cloud-sandbox-runtime-selection-2026-10-23.md)）。
 > - **Plan 只读规划模式**：新增 `PermissionMode::Plan`（`plan`），`ApprovalPolicy::read_only()` + `Gate::Deny` + 工具目录自动裁减至 `Risk::Safe` + 系统提示词同步约束，打通 Rust / CLI / Flutter UI，并在 Plan 模式下提供输入框上方一键切回执行档位提示条（`PlanModeBanner`）。
 > - **跨设备「运行中会话」列表**：`cortex-agentd` 新增 `GET /runs`（并发扇出该账号活跃云端容器与反向隧道机器，`?local_only=1` 防递归），`cortex-local` 桌面端合并远端运行列表，Flutter `loadSessions` 自动同步至 `ChatState.unfinished`。
 > - **技术债收尾**：① 清空并移除 `cortex-agentd` 的历史过渡清单 `pending_cutover_routes()`，全部 7 条路由迁入 `protected_routes!` 走统一认证中间件；② 修复 `BackgroundBooks` 只增不删问题（单会话已结束任务上限 16、30 分钟日志 TTL、2 小时闲置运行任务自动回收、跨会话 8 会话 LRU 上限与退出前兜底回收）。

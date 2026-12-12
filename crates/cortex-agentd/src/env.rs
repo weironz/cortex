@@ -78,6 +78,23 @@ pub const CACHE_BUDGET_BYTES: i64 = 8 * 1024 * 1024 * 1024;
 /// 会想「按用户分开更安全吧」，然后把缓存命中率降到零。
 #[must_use]
 pub fn spec_hash(setup: Option<&[u8]>, base_image: &str) -> String {
+    spec_hash_for_runtime(setup, base_image, None, None)
+}
+
+/// 带 runtime 维度的环境哈希。
+///
+/// - 当 `runtime` 与 `setup_runtime` 均为 `None`（默认 `runc`）时，结果与
+///   [`spec_hash`] 逐字节相同，避免既有部署升级后无谓击穿缓存；
+/// - 启用非默认 runtime（例如 `runsc` / `runsc-commit`）时，把执行与
+///   setup 两个 runtime 都混入哈希，避免 `runc` 与 `runsc` 串用缓存镜像，
+///   也保证从 `runsc` 回滚到 `runc` 时自动回到原缓存键。
+#[must_use]
+pub fn spec_hash_for_runtime(
+    setup: Option<&[u8]>,
+    base_image: &str,
+    runtime: Option<&str>,
+    setup_runtime: Option<&str>,
+) -> String {
     let mut h = Sha256::new();
     h.update(base_image.as_bytes());
     h.update([0u8]); // 分隔，防「基镜像名尾部 + 脚本开头」拼出同一串
@@ -86,6 +103,14 @@ pub fn spec_hash(setup: Option<&[u8]>, base_image: &str) -> String {
         // 没有 setup.sh 与「有一个空的 setup.sh」必须是**不同**的 hash：
         // 前者用基镜像，后者要真的跑一次（脚本可能被清空是一次有意的改动）
         None => h.update(b"<no-setup>"),
+    }
+    if runtime.is_some() || setup_runtime.is_some() {
+        h.update([0u8]);
+        h.update(b"runtime=");
+        h.update(runtime.unwrap_or("default").as_bytes());
+        h.update([0u8]);
+        h.update(b"setup_runtime=");
+        h.update(setup_runtime.unwrap_or("default").as_bytes());
     }
     format!("{:x}", h.finalize())[..16].to_owned()
 }
@@ -282,6 +307,29 @@ mod tests {
             vec!["t1".to_owned(), "t2".to_owned()],
             "900 要降到 350，删两个（剩 300）就够了。删三个是多删了一个，\
              而每多删一个就是下次多一次十分钟的 setup"
+        );
+    }
+
+    #[test]
+    fn runtime_dimension_isolates_cache_tags_and_preserves_default_runc_hash() {
+        let script = Some(b"pip install numpy\n".as_slice());
+        let base = "cortex/sandbox:dev";
+        let legacy = spec_hash(script, base);
+        let default_rt = spec_hash_for_runtime(script, base, None, None);
+        assert_eq!(
+            legacy, default_rt,
+            "默认 runtime（未配置）必须与旧 spec_hash 保持一致，避免无谓击穿既有缓存"
+        );
+
+        let runsc = spec_hash_for_runtime(script, base, Some("runsc"), Some("runsc"));
+        let runsc_commit = spec_hash_for_runtime(script, base, Some("runsc"), Some("runsc-commit"));
+        assert_ne!(
+            default_rt, runsc,
+            "runc 与 runsc 不得共用同一个 committed image 缓存 tag"
+        );
+        assert_ne!(
+            runsc, runsc_commit,
+            "不同 setup runtime 产出的缓存镜像必须各自隔离"
         );
     }
 }

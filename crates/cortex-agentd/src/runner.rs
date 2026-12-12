@@ -43,6 +43,21 @@ const DEFAULT_IMAGE: &str = "cortex/sandbox:dev";
 /// 拉不到的表现是起沙箱时报 `No such image`，不是静默回落。
 const IMAGE_ENV: &str = "CORTEX_SANDBOX_IMAGE";
 
+/// 受信任的沙箱执行容器 runtime（例如 `runsc`）。
+///
+/// 留空或未设置 = 使用 Docker daemon 默认 runtime（`runc`），行为与历史完全一致。
+/// 显式启用时会在 `preflight` 校验 daemon 已注册该 runtime，不存在直接失败，
+/// **绝不静默降级回 `runc`**（见 `docs/cloud-sandbox-runtime-selection-2026-10-23.md`）。
+const RUNTIME_ENV: &str = "CORTEX_SANDBOX_RUNTIME";
+
+/// setup/commit 临时容器使用的 runtime（例如 `runsc-commit`）。
+///
+/// 留空或未设置时继承 [`RUNTIME_ENV`]；显式设置时同样由 `preflight` 强校验。
+const SETUP_RUNTIME_ENV: &str = "CORTEX_SANDBOX_SETUP_RUNTIME";
+
+/// 写入容器 label 的 runtime 标识键名，用于 `docker inspect` 核对与运维排查。
+const RUNTIME_LABEL: &str = "cortex.sandbox.runtime";
+
 /// 容器 env 里放沙箱令牌的那个变量名。
 ///
 /// 提成常量只为一件事：`spec_with_image` 写它、`token_matches` 读它，
@@ -497,6 +512,12 @@ pub struct DockerRunner {
     /// 沙箱镜像。启动时从 [`IMAGE_ENV`] 读一次，之后不变 ——
     /// **请求改不了它**（`spec_*` 全部只读这个字段）。
     image: String,
+    /// 执行沙箱容器的 Docker runtime（`None` = daemon 默认 `runc`）。
+    /// 仅从受信任环境变量 [`RUNTIME_ENV`] 读取，请求侧不可指定。
+    runtime: Option<String>,
+    /// setup/commit 容器的 Docker runtime（`None` = daemon 默认 `runc`）。
+    /// 未单独配置 [`SETUP_RUNTIME_ENV`] 时继承 `runtime`。
+    setup_runtime: Option<String>,
 }
 
 /// 从回调地址里取出主机名 —— 在这套拓扑里它就是记忆服务的**容器名**。
@@ -525,12 +546,107 @@ fn resolve_image(raw: Option<&str>) -> String {
         .unwrap_or_else(|| DEFAULT_IMAGE.to_owned())
 }
 
+/// 解析并校验受信任的 Docker runtime 名称。空串当未设置；控制字符直接拒绝。
+fn resolve_runtime(raw: Option<&str>, var_name: &str) -> Result<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err(CortexError::Config(format!(
+            "{var_name} 的值 {raw:?} 包含控制字符，已拒绝"
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(CortexError::Config(format!(
+            "{var_name} 的值 {trimmed:?} 不合法：只允许 ASCII 字母、数字、`-`、`_`、`.` 且不超过 64 字节"
+        )));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// 解析 `(执行 runtime, setup/commit runtime)` 对：后者未设时继承前者。
+fn resolve_runtime_pair(
+    exec_raw: Option<&str>,
+    setup_raw: Option<&str>,
+) -> Result<(Option<String>, Option<String>)> {
+    let exec = resolve_runtime(exec_raw, RUNTIME_ENV)?;
+    let setup = match resolve_runtime(setup_raw, SETUP_RUNTIME_ENV)? {
+        Some(explicit) => Some(explicit),
+        None => exec.clone(),
+    };
+    Ok((exec, setup))
+}
+
+/// 校验配置要求的 runtime 是否全部已在 Docker daemon 注册。
+///
+/// 显式配置了 `runsc` 但 daemon 未注册时**必须拒绝启动或创建**，
+/// 绝不静默降回 `runc` —— 那样运维以为开了内核隔离，实际跑在默认容器里。
+fn check_daemon_runtimes(
+    required: &[&str],
+    available: Option<&HashMap<String, bollard::models::Runtime>>,
+) -> Result<()> {
+    if required.is_empty() {
+        return Ok(());
+    }
+    let Some(map) = available else {
+        return Err(CortexError::Config(format!(
+            "docker daemon 未返回已注册 runtime 列表，无法验证 {:?}；拒绝静默降级回默认 runc",
+            required
+        )));
+    };
+    let mut names: Vec<&str> = map.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    for &want in required {
+        if !map.contains_key(want) {
+            return Err(CortexError::Config(format!(
+                "配置的沙箱 runtime {want:?} 未在 docker daemon 注册（当前可用：{}）；\
+                 拒绝静默降级回默认 runc。请先在宿主安装并注册该 runtime，或清空 {RUNTIME_ENV} / {SETUP_RUNTIME_ENV}",
+                if names.is_empty() {
+                    "<无>".to_owned()
+                } else {
+                    names.join(", ")
+                }
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 判断一个现有容器实际运行的 runtime 是否与当前期望一致。
+///
+/// - 期望非默认 runtime（例如 `Some("runsc")`）：要求 `HostConfig.runtime` 精确匹配；
+/// - 期望默认 runtime（`None`）：只接受 `None` / `""` / `"runc"`（且 label 若存在也须为 `default` 或 `runc`），
+///   确保从 `runsc` 回滚到默认 `runc` 时强制重建容器。
+fn container_runtime_matches(
+    expected: Option<&str>,
+    actual_runtime: Option<&str>,
+    actual_label: Option<&str>,
+) -> bool {
+    let norm_actual = actual_runtime.map(str::trim).filter(|s| !s.is_empty());
+    match expected {
+        Some(want) => norm_actual == Some(want),
+        None => {
+            let host_is_default = matches!(norm_actual, None | Some("runc"));
+            let label_is_default = matches!(actual_label, None | Some("default" | "runc"));
+            host_is_default && label_is_default
+        }
+    }
+}
+
 impl DockerRunner {
     /// 连本机 docker daemon。
     ///
     /// # Errors
-    /// 连不上（没装 / 没权限 / daemon 没起）。**不静默降级**：一个连不上
-    /// docker 的 cortexd 起不了任何沙箱，而那该在启动时就说清楚，
+    /// 连不上（没装 / 没权限 / daemon 没起）或 runtime 变量不合法。**不静默降级**：
+    /// 一个连不上 docker 的 cortexd 起不了任何沙箱，而那该在启动时就说清楚，
     /// 不是等用户点了「新建沙箱会话」才报一句看不懂的错。
     pub fn connect(
         remote: impl Into<String>,
@@ -540,17 +656,34 @@ impl DockerRunner {
         let docker = Docker::connect_with_local_defaults()
             .map_err(|e| CortexError::Config(format!("连不上 docker daemon：{e}")))?;
         let image = resolve_image(std::env::var(IMAGE_ENV).ok().as_deref());
-        tracing::info!(%image, "沙箱镜像");
+        let (runtime, setup_runtime) = resolve_runtime_pair(
+            std::env::var(RUNTIME_ENV).ok().as_deref(),
+            std::env::var(SETUP_RUNTIME_ENV).ok().as_deref(),
+        )?;
+        tracing::info!(
+            %image,
+            runtime = runtime.as_deref().unwrap_or("default(runc)"),
+            setup_runtime = setup_runtime.as_deref().unwrap_or("default(runc)"),
+            "沙箱镜像与 runtime"
+        );
         Ok(Self {
             docker,
             remote: remote.into(),
             same_network,
             relay: relay.into(),
             image,
+            runtime,
+            setup_runtime,
         })
     }
 
-    /// 真的握一次手，并确认沙箱镜像在本地。
+    /// 当前配置的执行容器 runtime 名（`None` = Docker 默认 `runc`）。
+    #[must_use]
+    pub fn runtime_name(&self) -> Option<&str> {
+        self.runtime.as_deref()
+    }
+
+    /// 真的握一次手，确认沙箱镜像在本地，且显式启用的 runtime 已在 daemon 注册。
     ///
     /// [`Self::connect`] 只是造客户端，**不发任何请求** —— socket 是 `/dev/null`、
     /// 没权限、daemon 没起，它一样返回 `Ok`。不 ping 的话这些全部要等到用户
@@ -559,10 +692,12 @@ impl DockerRunner {
     /// 镜像也一并查：cortexd **不会自己 pull**（节点上的镜像由部署脚本拉），
     /// 少了它的表现是每次起沙箱报 `No such image`，同样只有用户才碰得到。
     ///
-    /// 两者都只**报告**不阻断：返回 `Err` 的调用方决定要不要关掉沙箱。
+    /// 若配置了 `CORTEX_SANDBOX_RUNTIME` 或 `CORTEX_SANDBOX_SETUP_RUNTIME`，
+    /// 会进一步调用 `docker info` 核实这些 runtime 均已注册；未注册直接报错，
+    /// 绝不静默降级回 `runc`。
     ///
     /// # Errors
-    /// daemon 握手失败，或镜像不在本地。
+    /// daemon 握手失败、镜像不在本地，或显式配置的 runtime 未在 daemon 注册。
     pub async fn preflight(&self) -> Result<()> {
         self.docker.version().await.map_err(|e| {
             CortexError::Config(format!(
@@ -576,6 +711,28 @@ impl DockerRunner {
                  先 docker pull，或用 {IMAGE_ENV} 指到已经拉下来的那个 tag",
                 self.image
             )));
+        }
+        let mut required: Vec<&str> = Vec::new();
+        if let Some(rt) = self.runtime.as_deref() {
+            required.push(rt);
+        }
+        if let Some(srt) = self.setup_runtime.as_deref()
+            && !required.contains(&srt)
+        {
+            required.push(srt);
+        }
+        if !required.is_empty() {
+            let info = self.docker.info().await.map_err(|e| {
+                CortexError::Config(format!(
+                    "查询 docker info 以验证沙箱 runtime {:?} 失败：{e}",
+                    required
+                ))
+            })?;
+            check_daemon_runtimes(&required, info.runtimes.as_ref())?;
+            tracing::info!(
+                runtimes = ?required,
+                "docker daemon 已确认注册所需的沙箱 runtime"
+            );
         }
         Ok(())
     }
@@ -668,6 +825,29 @@ impl DockerRunner {
             // 一个我们说不清跑着什么的容器，不该被当成好的留下来
             _ => false,
         }
+    }
+
+    /// 这个正在跑的容器，跑的是不是当前配置的 runtime（例如 `runsc` vs 默认 `runc`）。
+    ///
+    /// 切换 runtime 时绝不复用旧语义的容器：读不到信息时按不匹配处理，强制重建。
+    async fn runtime_matches(&self, name: &str) -> bool {
+        let Ok(info) = self
+            .docker
+            .inspect_container(name, None::<qp::InspectContainerOptions>)
+            .await
+        else {
+            return false;
+        };
+        let actual_runtime = info.host_config.and_then(|hc| hc.runtime);
+        let actual_label = info
+            .config
+            .and_then(|c| c.labels)
+            .and_then(|mut m| m.remove(RUNTIME_LABEL));
+        container_runtime_matches(
+            self.runtime.as_deref(),
+            actual_runtime.as_deref(),
+            actual_label.as_deref(),
+        )
     }
 
     fn volume_name(scope: &str) -> String {
@@ -843,7 +1023,12 @@ impl DockerRunner {
     /// 会话起不来」是明显更坏的取舍。
     async fn prepare_image(&self, scope: &str) -> String {
         let setup = self.read_setup_script(scope).await;
-        let hash = crate::env::spec_hash(setup.as_deref(), &self.image);
+        let hash = crate::env::spec_hash_for_runtime(
+            setup.as_deref(),
+            &self.image,
+            self.runtime.as_deref(),
+            self.setup_runtime.as_deref(),
+        );
         let tag = crate::env::cache_tag(&hash);
 
         // 命中就直接用。**这里就是全部的「缓存失效」逻辑** ——
@@ -951,12 +1136,20 @@ impl DockerRunner {
     ///   出网 allowlist 是给 agent 阶段的（Codex 的两阶段模型同此）。
     /// - **不发沙箱令牌**：这个容器不跑 agent，不需要任何 cortexd 凭据。
     ///   给了就是白送一把。
-    async fn run_setup_and_commit(&self, scope: &str, tag: &str) -> Result<()> {
-        let name = format!("{}-setup", Self::container_name(scope));
-        self.force_remove(&name).await;
-
-        let spec = ContainerCreateBody {
+    ///
+    /// 构造 setup/commit 临时容器的规格（纯函数，便于单测独立验证 setup runtime）。
+    fn setup_spec(&self, scope: &str) -> ContainerCreateBody {
+        let mut labels = HashMap::new();
+        labels.insert(
+            RUNTIME_LABEL.to_owned(),
+            self.setup_runtime
+                .as_deref()
+                .unwrap_or("default")
+                .to_owned(),
+        );
+        ContainerCreateBody {
             image: Some(self.image.clone()),
+            labels: Some(labels),
             // **必须覆盖 ENTRYPOINT。**
             //
             // 镜像的 ENTRYPOINT 是 `sandbox-entrypoint`，它最后
@@ -1007,10 +1200,18 @@ impl DockerRunner {
                 pids_limit: Some(PIDS_LIMIT),
                 cap_drop: Some(vec!["ALL".to_owned()]),
                 security_opt: Some(vec!["no-new-privileges".to_owned()]),
+                runtime: self.setup_runtime.clone(),
                 ..Default::default()
             }),
             ..Default::default()
-        };
+        }
+    }
+
+    async fn run_setup_and_commit(&self, scope: &str, tag: &str) -> Result<()> {
+        let name = format!("{}-setup", Self::container_name(scope));
+        self.force_remove(&name).await;
+
+        let spec = self.setup_spec(scope);
 
         self.docker
             .create_container(
@@ -1270,6 +1471,10 @@ impl DockerRunner {
         let mut labels = HashMap::new();
         labels.insert("cortex.sandbox.scope".to_owned(), scope.to_owned());
         labels.insert("cortex.sandbox.spec".to_owned(), spec_hash.to_owned());
+        labels.insert(
+            RUNTIME_LABEL.to_owned(),
+            self.runtime.as_deref().unwrap_or("default").to_owned(),
+        );
 
         let mut tmpfs = HashMap::new();
         tmpfs.insert("/tmp".to_owned(), TMPFS_SIZE.to_owned());
@@ -1362,6 +1567,7 @@ impl DockerRunner {
                     maximum_retry_count: None,
                 }),
                 network_mode: Some(NETWORK.to_owned()),
+                runtime: self.runtime.clone(),
                 // `port_bindings` 与 `extra_hosts` 都刻意留空：
                 //
                 // - 端口：internal 网段上不生效（见上面那段）
@@ -1490,22 +1696,25 @@ impl SandboxRunner for DockerRunner {
         if let Some(h) = self.status(scope).await? {
             let token_ok = self.token_matches(&name, token).await;
             let image_ok = self.image_matches(&name).await;
-            if token_ok && image_ok {
+            let runtime_ok = self.runtime_matches(&name).await;
+            if token_ok && image_ok && runtime_ok {
                 return Ok(h);
             }
             // **不试图把旧令牌捡回来用**：agentd 重启之后那些容器本来就该被
             // 重新接管，让一个带着旧凭据的容器继续跑才是问题
             // （见 `sandbox_token` 的模块文档）。
             //
-            // 日志点名是哪一条不满足：两者的运维动作完全不同 ——
-            // 令牌对不上是「agentd 重启过」，镜像对不上是「发过新版本」。
-            // 合成一句「重建它」的话，一台每轮都在重建容器的机器
-            // （比如 TOKEN_ENV 写歪了）看起来只是「有点慢」
-            tracing::info!(
-                sandbox = %name,
-                reason = if !token_ok { "令牌对不上（多半是 agentd 重启过）" } else { "镜像不是当前这个（多半是发过新版本）" },
-                "容器还在但要重建"
-            );
+            // 日志点名是哪一条不满足：三者的运维动作完全不同 ——
+            // 令牌对不上是「agentd 重启过」，镜像对不上是「发过新版本」，
+            // runtime 对不上是「切换了 runc ↔ runsc」。
+            let reason = if !token_ok {
+                "令牌对不上（多半是 agentd 重启过）"
+            } else if !image_ok {
+                "镜像不是当前这个（多半是发过新版本）"
+            } else {
+                "runtime 不是当前这个（例如 runc ↔ runsc 切换）"
+            };
+            tracing::info!(sandbox = %name, reason, "容器还在但要重建");
         }
 
         // 停着的同名容器要先删掉：它的 env 里带着**上一把**沙箱令牌，
@@ -1748,6 +1957,8 @@ mod tests {
             same_network: false,
             relay: "http://127.0.0.1:3129".into(),
             image: DEFAULT_IMAGE.to_owned(),
+            runtime: None,
+            setup_runtime: None,
         }
     }
 
@@ -1924,6 +2135,118 @@ mod tests {
             spec.image.as_deref(),
             Some("acr.example.com/ns/cortex-sandbox:v1"),
             "spec 的镜像必须跟着 runner 的配置走"
+        );
+    }
+
+    #[test]
+    fn runtime_config_validation_and_spec_isolation() {
+        assert_eq!(
+            resolve_runtime_pair(None, None).expect("默认应成功"),
+            (None, None),
+            "未配置时应保持默认 None（Docker 默认 runc）"
+        );
+        assert_eq!(
+            resolve_runtime_pair(Some(""), Some("   ")).expect("空串当未设"),
+            (None, None),
+            "空串与空白不能顶掉默认行为"
+        );
+        assert_eq!(
+            resolve_runtime_pair(Some("runsc"), None).expect("setup 应继承 exec"),
+            (Some("runsc".to_owned()), Some("runsc".to_owned())),
+            "未单独配置 setup runtime 时应继承执行 runtime"
+        );
+        assert_eq!(
+            resolve_runtime_pair(Some("runsc"), Some("runsc-commit")).expect("分离 setup runtime"),
+            (Some("runsc".to_owned()), Some("runsc-commit".to_owned())),
+            "setup/commit 允许独立配置 runtime"
+        );
+        for bad in ["runsc --flag", "../runsc", "runsc\n", "a/b"] {
+            assert!(
+                resolve_runtime(Some(bad), RUNTIME_ENV).is_err(),
+                "非法 runtime 名 {bad:?} 必须在启动期直接拒绝"
+            );
+        }
+
+        let mut r = runner();
+        r.runtime = Some("runsc".to_owned());
+        r.setup_runtime = Some("runsc-commit".to_owned());
+
+        let exec_spec = r.spec_with_image("u1", "tok", "hash", DEFAULT_IMAGE);
+        assert_eq!(
+            exec_spec
+                .host_config
+                .as_ref()
+                .and_then(|h| h.runtime.as_deref()),
+            Some("runsc"),
+            "执行容器必须写入 HostConfig.runtime=runsc"
+        );
+        assert_eq!(
+            exec_spec
+                .labels
+                .as_ref()
+                .and_then(|l| l.get(RUNTIME_LABEL))
+                .map(String::as_str),
+            Some("runsc"),
+            "执行容器 label 应记录 runtime"
+        );
+
+        let setup_spec = r.setup_spec("u1");
+        assert_eq!(
+            setup_spec
+                .host_config
+                .as_ref()
+                .and_then(|h| h.runtime.as_deref()),
+            Some("runsc-commit"),
+            "setup/commit 容器必须写入独立的 setup_runtime"
+        );
+    }
+
+    #[test]
+    fn preflight_rejects_unregistered_runtime_without_silent_fallback() {
+        assert!(
+            check_daemon_runtimes(&[], None).is_ok(),
+            "未启用自定义 runtime 时不要求 daemon 返回列表"
+        );
+
+        let mut avail = HashMap::new();
+        avail.insert("runc".to_owned(), bollard::models::Runtime::default());
+        assert!(
+            check_daemon_runtimes(&["runsc"], Some(&avail)).is_err(),
+            "daemon 未注册 runsc 时必须报错，绝不能静默降级回 runc"
+        );
+
+        avail.insert("runsc".to_owned(), bollard::models::Runtime::default());
+        avail.insert(
+            "runsc-commit".to_owned(),
+            bollard::models::Runtime::default(),
+        );
+        assert!(
+            check_daemon_runtimes(&["runsc", "runsc-commit"], Some(&avail)).is_ok(),
+            "daemon 已注册全部所需 runtime 时应通过预检"
+        );
+    }
+
+    #[test]
+    fn container_reuse_detects_runtime_switches_in_both_directions() {
+        assert!(
+            container_runtime_matches(None, None, None),
+            "默认配置可复用旧默认容器"
+        );
+        assert!(
+            container_runtime_matches(None, Some("runc"), Some("default")),
+            "默认配置可复用显式 runc 容器"
+        );
+        assert!(
+            !container_runtime_matches(Some("runsc"), Some("runc"), Some("default")),
+            "切到 runsc 后不得复用旧 runc 容器"
+        );
+        assert!(
+            !container_runtime_matches(None, Some("runsc"), Some("runsc")),
+            "从 runsc 回滚到默认 runc 后不得复用旧 runsc 容器"
+        );
+        assert!(
+            container_runtime_matches(Some("runsc"), Some("runsc"), Some("runsc")),
+            "同为 runsc 时允许幂等复用"
         );
     }
 
@@ -2233,6 +2556,8 @@ mod tests {
             same_network: true,
             relay: "http://127.0.0.1:3129".into(),
             image: DEFAULT_IMAGE.to_owned(),
+            runtime: None,
+            setup_runtime: None,
         };
         let scope = format!("ttfp{}", std::process::id());
         let container = format!("{NAME_PREFIX}{scope}");
