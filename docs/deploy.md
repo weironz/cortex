@@ -469,16 +469,9 @@ sed -i -E 's|^CORTEX_VERSION=.*|CORTEX_VERSION=v<上一版>|' .env
 
 ## 七、部署完之后
 
-这台机器上的 Cortex 与备份链路是两件事，装完**备份并没有自动开起来**：
+核对容器与健康接口状态（`curl -s http://127.0.0.1:8080/health` 或生产域名 `/api/health`），确认 `database` 与对象存储均正常。
 
-```bash
-cd /data/cortex
-just backup          # 或直接 bash scripts/pg-backup.sh
-just notify-test     # 备份坏了要有人知道
-just drill           # ★ 没演练过的备份等于没有备份
-```
-
-并把看门狗放进 cron（见 [operations.md](operations.md) 的「定时任务」）。
+> 本仓库原有的 `cortex-backup`、`just backup` / `just notify-test` / `just drill` / `just watchdog` 已于 2026-12-13 全部下线移除；如需数据容灾，请直接使用宿主机/云厂商快照或托管 Postgres 备份（见 [operations.md](operations.md)）。
 
 ---
 

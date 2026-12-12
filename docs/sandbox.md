@@ -160,7 +160,7 @@ Container => has_filesystem() = true, allows_escape_prompt() = false
    无改动那次落到 `nothing to commit`（不留空提交，纯聊天占绝大多数）。
 
    `.git` 同在卷上，防不了整卷删 —— 那是第 1 层的职责，两层缺一不可。
-3. **确认开关保留**：`PermissionMode` 三档本来就随 `ChatRequest` 进容器，
+3. **确认开关保留**：`PermissionMode` 四档（`ask` / `plan` / `accept_edits` / `bypass_full_access_v1`）本来就随 `ChatRequest` 进容器，
    `confirm_at: Execute` 也已存在。做成**会话级可选项**，默认免确认。
    砍掉它省不了工程量，只省一个默认值判断。
 
