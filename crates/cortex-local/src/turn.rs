@@ -1328,18 +1328,40 @@ struct SessionContext {
 }
 
 /// 会话 → 后台命令簿。见 `Engine::background`。
+///
+/// 按会话记录最近访问时间，并在每次取用时做跨会话清理：
+/// - 全部任务已结束且闲置超过 [`Self::IDLE_FINISHED_TTL`]：释放整本簿子与 64 KiB 输出缓冲；
+/// - 仍有运行中任务但会话超过 [`Self::IDLE_RUNNING_TTL`] 无人访问：自动中止并记日志，
+///   避免长期运行累积孤儿进程；
+/// - 同时保留运行中后台任务的会话超过 [`Self::MAX_RUNNING_SESSIONS`]：按最近访问时间淘汰最旧会话。
 #[derive(Clone, Default)]
 pub struct BackgroundBooks(
-    Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<RunPrincipalKey, cortex_agent::background::Tasks>,
-        >,
-    >,
+    Arc<std::sync::Mutex<std::collections::HashMap<RunPrincipalKey, BackgroundBookEntry>>>,
 );
 
+struct BackgroundBookEntry {
+    tasks: cortex_agent::background::Tasks,
+    last_touched: std::time::Instant,
+}
+
 impl BackgroundBooks {
-    /// 拿这条会话那本（没有就开一本）。
+    /// 仍有运行中任务时的会话闲置回收窗口（2 小时）。
+    ///
+    /// 足够覆盖长跑 dev server / watch 测试（活跃会话每轮都会刷新 `last_touched`），
+    /// 又避免隔夜或切走后遗忘的后台子进程常驻到进程退出。
+    pub(crate) const IDLE_RUNNING_TTL: std::time::Duration =
+        std::time::Duration::from_secs(2 * 60 * 60);
+
+    /// 所有任务均已结束后的日志保留窗口（30 分钟）。
+    pub(crate) const IDLE_FINISHED_TTL: std::time::Duration =
+        std::time::Duration::from_secs(30 * 60);
+
+    /// 跨会话同时允许持有运行中后台任务的最多会话数。
+    pub(crate) const MAX_RUNNING_SESSIONS: usize = 8;
+
+    /// 拿这条会话那本（没有就开一本），顺带按闲置窗口与跨会话上限回收旧簿子。
     fn for_session(&self, key: &RunPrincipalKey) -> cortex_agent::background::Tasks {
+        let now = std::time::Instant::now();
         let mut m = match self.0.lock() {
             Ok(m) => m,
             // 锁坏了（另一个线程 panic 过）就给一本新的：后台任务不是
@@ -1347,7 +1369,119 @@ impl BackgroundBooks {
             // 是把一次可恢复的意外升级成事故
             Err(_) => return cortex_agent::background::Tasks::default(),
         };
-        m.entry(key.clone()).or_default().clone()
+        Self::sweep_locked(
+            &mut m,
+            now,
+            Self::IDLE_RUNNING_TTL,
+            Self::IDLE_FINISHED_TTL,
+            Some(key),
+        );
+        let entry = m.entry(key.clone()).or_insert_with(|| BackgroundBookEntry {
+            tasks: cortex_agent::background::Tasks::default(),
+            last_touched: now,
+        });
+        entry.last_touched = now;
+        entry.tasks.clone()
+    }
+
+    /// 进程退出时回收全部会话的运行中后台任务，返回被停掉的个数。
+    pub(crate) fn kill_all_sessions(&self) -> usize {
+        let Ok(mut m) = self.0.lock() else {
+            return 0;
+        };
+        let mut killed = 0;
+        for entry in m.values() {
+            killed += entry.tasks.kill_all();
+        }
+        m.clear();
+        killed
+    }
+
+    #[cfg(test)]
+    fn sweep_at(
+        &self,
+        now: std::time::Instant,
+        idle_running_ttl: std::time::Duration,
+        idle_finished_ttl: std::time::Duration,
+        protected: Option<&RunPrincipalKey>,
+    ) -> (usize, usize) {
+        let Ok(mut m) = self.0.lock() else {
+            return (0, 0);
+        };
+        Self::sweep_locked(&mut m, now, idle_running_ttl, idle_finished_ttl, protected)
+    }
+
+    /// 清理过期日志、回收长时闲置的运行中后台进程，并按 LRU 守住跨会话并发上限。
+    /// 返回 `(被中止的运行中任务数, 被移除的会话簿子数)`。
+    fn sweep_locked(
+        m: &mut std::collections::HashMap<RunPrincipalKey, BackgroundBookEntry>,
+        now: std::time::Instant,
+        idle_running_ttl: std::time::Duration,
+        idle_finished_ttl: std::time::Duration,
+        protected: Option<&RunPrincipalKey>,
+    ) -> (usize, usize) {
+        let mut killed_tasks = 0usize;
+        let mut drop_keys: Vec<RunPrincipalKey> = Vec::new();
+
+        for (k, entry) in m.iter() {
+            entry
+                .tasks
+                .prune_finished_older_than(now, idle_finished_ttl);
+            if protected.is_some_and(|p| p == k) {
+                continue;
+            }
+            let idle = now.saturating_duration_since(entry.last_touched);
+            let running = entry.tasks.running_count();
+            if running > 0 && idle >= idle_running_ttl {
+                let killed = entry.tasks.kill_all();
+                killed_tasks += killed;
+                tracing::info!(
+                    session = %k.session_id(),
+                    killed,
+                    idle_secs = idle.as_secs(),
+                    "后台任务：会话长期闲置，已自动回收遗留子进程"
+                );
+                drop_keys.push(k.clone());
+            } else if running == 0 && (entry.tasks.is_empty() || idle >= idle_finished_ttl) {
+                drop_keys.push(k.clone());
+            }
+        }
+        for k in &drop_keys {
+            m.remove(k);
+        }
+
+        // 跨会话运行上限：按 last_touched 从旧到新回收超出上限的会话（保护当前会话）。
+        let mut active_sessions: Vec<(RunPrincipalKey, std::time::Instant)> = m
+            .iter()
+            .filter(|(k, e)| e.tasks.running_count() > 0 && !protected.is_some_and(|p| p == *k))
+            .map(|(k, e)| (k.clone(), e.last_touched))
+            .collect();
+        let protected_running = usize::from(
+            protected
+                .and_then(|p| m.get(p))
+                .is_some_and(|e| e.tasks.running_count() > 0),
+        );
+        let total_running_sessions = active_sessions.len() + protected_running;
+        let mut evicted_sessions = drop_keys.len();
+        if total_running_sessions > Self::MAX_RUNNING_SESSIONS {
+            active_sessions.sort_by_key(|(_, at)| *at);
+            let excess = total_running_sessions - Self::MAX_RUNNING_SESSIONS;
+            for (k, _) in active_sessions.into_iter().take(excess) {
+                if let Some(entry) = m.remove(&k) {
+                    let killed = entry.tasks.kill_all();
+                    killed_tasks += killed;
+                    evicted_sessions += 1;
+                    tracing::info!(
+                        session = %k.session_id(),
+                        killed,
+                        max_sessions = Self::MAX_RUNNING_SESSIONS,
+                        "后台任务：跨会话并发上限已满，按最近访问顺序回收最旧会话后台进程"
+                    );
+                }
+            }
+        }
+
+        (killed_tasks, evicted_sessions)
     }
 }
 
@@ -1552,7 +1686,11 @@ mod principal_scoped_books {
     use super::*;
 
     fn key(user: &str, token: &str, generation: u64) -> RunPrincipalKey {
-        RunPrincipal::for_test("deployment", user, "shared-session", token, generation)
+        key_for(user, "shared-session", token, generation)
+    }
+
+    fn key_for(user: &str, session: &str, token: &str, generation: u64) -> RunPrincipalKey {
+        RunPrincipal::for_test("deployment", user, session, token, generation)
             .key()
             .clone()
     }
@@ -1615,5 +1753,96 @@ mod principal_scoped_books {
         );
 
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn background_books_sweep_reaps_idle_sessions_and_preserves_active_ones() {
+        let books = BackgroundBooks::default();
+        let active = key_for("user-a", "sess-active", "tok", 1);
+        let idle_running = key_for("user-a", "sess-idle-running", "tok", 1);
+        let idle_finished = key_for("user-a", "sess-idle-finished", "tok", 1);
+
+        let t_active = tokio::spawn(std::future::pending::<()>());
+        let t_idle = tokio::spawn(std::future::pending::<()>());
+        let t_done = tokio::spawn(async {});
+
+        books
+            .for_session(&idle_running)
+            .open("job-idle", "old-dev", t_idle.abort_handle())
+            .expect("登记闲置运行任务");
+        books
+            .for_session(&idle_finished)
+            .open("job-done", "echo", t_done.abort_handle())
+            .expect("登记已结束任务");
+        books.for_session(&idle_finished).finish("job-done", 0);
+        books
+            .for_session(&active)
+            .open("job-live", "active-dev", t_active.abort_handle())
+            .expect("登记活跃任务");
+
+        let future = std::time::Instant::now() + BackgroundBooks::IDLE_RUNNING_TTL;
+        let (killed, evicted) = books.sweep_at(
+            future,
+            BackgroundBooks::IDLE_RUNNING_TTL,
+            BackgroundBooks::IDLE_FINISHED_TTL,
+            Some(&active),
+        );
+        assert_eq!(killed, 1, "只应回收长期闲置会话的 1 个运行中任务");
+        assert_eq!(evicted, 2, "闲置运行与已结束两本簿子都应被释放");
+        assert_eq!(
+            books.for_session(&active).running_count(),
+            1,
+            "当前活跃会话的 dev server 不得被误杀"
+        );
+        assert_eq!(
+            books.for_session(&idle_running).running_count(),
+            0,
+            "被回收后的闲置会话不应再残留运行中任务"
+        );
+
+        assert_eq!(books.kill_all_sessions(), 1, "关停回收应清掉剩余活跃任务");
+        t_active.abort();
+        t_idle.abort();
+    }
+
+    #[tokio::test]
+    async fn background_books_enforces_cross_session_running_cap_by_lru() {
+        let books = BackgroundBooks::default();
+        let mut handles = Vec::new();
+        let mut keys = Vec::new();
+
+        for i in 0..=(BackgroundBooks::MAX_RUNNING_SESSIONS) {
+            let k = key_for("user-a", &format!("sess-{i:02}"), "tok", 1);
+            let h = tokio::spawn(std::future::pending::<()>());
+            books
+                .for_session(&k)
+                .open(&format!("job-{i}"), "server", h.abort_handle())
+                .expect("登记跨会话后台任务");
+            handles.push(h);
+            keys.push(k);
+        }
+
+        // 触发一次上限回收，保护最新创建的会话
+        let latest = keys.last().expect("至少有一个会话");
+        let (killed, _) = books.sweep_at(
+            std::time::Instant::now(),
+            BackgroundBooks::IDLE_RUNNING_TTL,
+            BackgroundBooks::IDLE_FINISHED_TTL,
+            Some(latest),
+        );
+        assert_eq!(
+            killed, 1,
+            "超过 MAX_RUNNING_SESSIONS 后应按 LRU 淘汰最旧会话的 1 个运行中任务"
+        );
+        assert_eq!(
+            books.for_session(latest).running_count(),
+            1,
+            "最新活跃会话的后台任务必须保留"
+        );
+
+        books.kill_all_sessions();
+        for h in handles {
+            h.abort();
+        }
     }
 }

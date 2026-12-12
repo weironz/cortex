@@ -28,7 +28,7 @@
 //! 形状上唯一要守住的是**豁免靠「不挂中间件」表达，不靠路径白名单**。
 //! 「中间件里判断 `path == "/health"` 就放行」是这类代码最经典的出事点：
 //! 加新路由的人不会想起去更新那张表，而漏掉的方向是**默认放行**。
-//! 这里拆成三个 `Router`，新加的路由默认落在受保护那一侧。
+//! 这里拆成两个 `Router`（`public_routes()` 与 `protected_routes!`），新加的路由默认落在受保护那一侧。
 
 mod agents;
 mod chat;
@@ -377,35 +377,29 @@ protected_routes! {
     // 反代进容器里那个 `cortex-local` —— 待确认的簿子在它身上（那个 crate 的
     // `confirm.rs`），这个进程一条记录都没有。形状与 `/chat` 一样，
     // 只是**不拉容器**，理由见 handler。
-    //
-    // 它在受保护侧而 `/chat` 还在过渡清单里，这不是不一致：过渡清单只减不
-    // 增，新路由一律落在受保护侧 —— 那正是 `protected_routes!` 那段文档说的
-    // 「加新路由的人不必记得任何事」。
     "/confirmations" [GET, POST] => get(confirmations).post(confirmations),
-    // ── 裸 `/runs/{id}`：重挂与停止 ──
-    //
-    // **客户端只认这一个名字。** 桌面端上它打的是本机 agent 的同名路由，
-    // 而 agentd 从前只有带 `/sandbox` 前缀的那条 —— 于是 Web 上
-    // 「关掉浏览器回来接着看」打的是一条根本不存在的路由，404 被客户端当成
-    // 「没在跑」静静吞掉。那个能力在 Web 上从来没生效过。
-    //
-    // 别名而不是让客户端按后端改路径：客户端**不该知道**自己连的是本机 agent
-    // 还是 agentd —— 那正是「两端同一套协议」这条设计的全部意义。
-    //
-    // 放这里而不是 `pending_cutover_routes`：那张单子**只允许变短**
-    // （`the_cutover_list_never_grows` 会当场变红，而它抓住了这次），
-    // 而这条是新加的，本来就该落在受保护侧。
     // ── 跨设备运行中会话列表与单会话重挂/停止 ──
     //
     // `GET /runs` 汇总当前账号名下所有活跃云端沙箱与已连线本机 agent 上正在跑的轮次；
     // 路由名与 `cortex-local` 保持逐字一致，客户端无需区分后端形态。
     "/runs" [GET] => get(list_runs),
     "/runs/{session_id}" [GET, DELETE] => get(attach_run).delete(attach_run),
+    // ── 对话与沙箱容器代理（已从历史过渡清单迁入受保护侧）──
+    //
+    // 身份体系已完全迁入本进程，全部走统一的 `auth::require` 中间件认证。
+    "/chat" [POST] => post(chat),
+    "/sandbox/runs/{session_id}" [GET, DELETE] => get(attach_run).delete(attach_run),
+    "/sandbox/files" [GET, PUT] => get(list_files).put(put_file),
+    "/sandbox/files/raw" [GET] => get(read_file),
+    "/sandbox/workspace.tar" [GET] => get(download_workspace),
+    "/sandbox/snapshots" [GET, POST] => get(list_snapshots).post(take_snapshot),
+    "/sandbox/snapshots/{id}/restore" [POST] => post(restore_snapshot)
+        .layer(axum::extract::DefaultBodyLimit::max(1024)),
 }
 
 /// 路由表。
 ///
-/// # 这个函数体里只允许出现来自那三份清单的 `.route()`
+/// # 这个函数体里只允许出现来自 `public_routes()` 的 `.route()`
 ///
 /// 别的一律写进 `protected_routes!`。写在这里的两种下场都很糟：加进
 /// `public` 就是完全不认证；加在 `protected_router(...)` 返回值之后
@@ -415,9 +409,6 @@ protected_routes! {
 pub fn router(state: AgentState) -> Router {
     let mut open = Router::new();
     for (path, method_router) in public_routes() {
-        open = open.route(path, method_router);
-    }
-    for (path, method_router) in pending_cutover_routes() {
         open = open.route(path, method_router);
     }
 
@@ -477,47 +468,6 @@ fn public_routes() -> Vec<(&'static str, axum::routing::MethodRouter<AgentState>
         // 它与 blob hash 刻意分开 —— hash 会出现在别的响应里，
         // 拿它当凭据等于「见过这张图的人永久有权限」。
         ("/s/{token}/{filename}", get(crate::gallery::shared_image)),
-    ]
-}
-
-/// **临时**：还没切过来的那几条，暂时不挂这个进程的认证。
-///
-/// # 为什么不能现在就挂上
-///
-/// access token 是**进程内存**里的一本簿子（[`crate::accounts::AccessBook`]），
-/// 两个进程不共享。眼下 `/auth/login` 在边缘上仍然指向记忆服务，于是客户端
-/// 手里那把 access token 是**记忆服务签的**，这个进程认不出来。现在把
-/// `/chat` 挂上 `require`，效果是所有已登录的用户当场全部 401。
-///
-/// 它们此刻并非无保护：每一条都要先向记忆服务换一把委托凭据，bearer 不对
-/// 那一步就 401，原样透出去。**保护在，只是判断在别人家里。**
-///
-/// # 这份清单必须缩到零
-///
-/// 边缘把 `/auth/*` 切到这个进程的那一刻（持久层阶段三），这里的每一条都
-/// 搬进 `protected_routes!`，这个函数与 `pending_cutover_is_shrinking`
-/// 一起删掉。`the_cutover_list_never_grows` 守住「只减不增」——
-/// 一份临时清单最常见的下场是变成永久清单。
-fn pending_cutover_routes() -> Vec<(&'static str, axum::routing::MethodRouter<AgentState>)> {
-    vec![
-        ("/chat", post(chat)),
-        // 重挂：与桌面端那条 `/runs/{id}` 是同一件事，只是要多穿一层容器。
-        // **不走 `ensure`**，理由见 handler
-        (
-            "/sandbox/runs/{session_id}",
-            get(attach_run).delete(attach_run),
-        ),
-        ("/sandbox/files", get(list_files).put(put_file)),
-        ("/sandbox/files/raw", get(read_file)),
-        ("/sandbox/workspace.tar", get(download_workspace)),
-        (
-            "/sandbox/snapshots",
-            get(list_snapshots).post(take_snapshot),
-        ),
-        (
-            "/sandbox/snapshots/{id}/restore",
-            post(restore_snapshot).layer(axum::extract::DefaultBodyLimit::max(1024)),
-        ),
     ]
 }
 

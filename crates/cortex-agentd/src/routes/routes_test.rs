@@ -471,35 +471,6 @@ fn the_public_list_stays_short() {
     );
 }
 
-/// 过渡清单**只减不增**。
-///
-/// 一份临时清单最常见的下场是变成永久清单：后来的人看见「这里有一组
-/// 不认证的路由」，就顺手往里加。数字写死之后，往里加会红。
-#[test]
-fn the_cutover_list_never_grows() {
-    let paths: Vec<&str> = pending_cutover_routes()
-        .into_iter()
-        .map(|(p, _)| p)
-        .collect();
-    assert_eq!(
-        paths,
-        vec![
-            "/chat",
-            "/sandbox/runs/{session_id}",
-            "/sandbox/files",
-            "/sandbox/files/raw",
-            "/sandbox/workspace.tar",
-            "/sandbox/snapshots",
-            "/sandbox/snapshots/{id}/restore",
-        ],
-        concat!(
-            "过渡清单变了。**只允许变短** —— 边缘把 /auth/* 切过来之后，",
-            "这些逐条搬进 protected_routes!，最后连同这个函数一起删掉。",
-            "往里加新路由是把临时状态变成永久状态",
-        )
-    );
-}
-
 /// **`/sessions/` 下面那些固定字面量，必须排在 `/sessions/{id}` 前面。**
 ///
 /// axum 按注册顺序匹配，而 `search` 与 `export` 长得跟一个会话 id 一样。
@@ -527,13 +498,13 @@ fn 会话下面的固定路径排在通配前面() {
     }
 }
 
-/// **不许在那三份清单之外注册路由。**
+/// **不许在 `public_routes()` 与 `protected_routes!` 之外注册路由。**
 ///
 /// 直接读路由表所在文件（`mod.rs`）的源码 —— 这是唯一能拦住它的手段：axum 不暴露
 /// 「这条路由挂没挂中间件」，所以类型系统帮不上忙。
 ///
-/// 判据是 `router()` 函数体里只允许出现 `.route(` 两次（两个 for 循环
-/// 各一次）。多出来的那一次，无论加在哪，都是不认证的。
+/// 判据是 `router()` 函数体里只允许出现 `.route(` 一次（`public_routes()` 的循环）。
+/// 多出来的那一次，无论加在哪，都是不认证的。
 #[test]
 fn router_registers_no_routes_outside_the_lists() {
     let code = include_str!("mod.rs");
@@ -553,10 +524,10 @@ fn router_registers_no_routes_outside_the_lists() {
     let registrations = body.matches(".route(").count();
     assert_eq!(
         registrations,
-        2,
+        1,
         concat!(
-            "router() 的函数体里出现了 {registrations} 处 `.route(`，应当只有两处",
-            "（public_routes 与 pending_cutover_routes 各一个循环）。",
+            "router() 的函数体里出现了 {registrations} 处 `.route(`，应当只有一处",
+            "（`public_routes()` 的循环；过渡清单已清空并全部迁入 `protected_routes!`）。",
             "多出来的那条**没有认证** —— 写在这里的路由要么进了公开侧，",
             "要么排在 route_layer 之后，两种都不认证。",
             "正确的位置是 protected_routes! 那份清单。",

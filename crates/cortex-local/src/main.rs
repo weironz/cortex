@@ -885,6 +885,10 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(bind = %actual, "本地 agent 已就绪");
 
     let server_result = axum::serve(listener, app).await;
+    let reaped_bg = engine.background.kill_all_sessions();
+    if reaped_bg > 0 {
+        tracing::info!(reaped_bg, "退出前已回收剩余后台命令子进程");
+    }
     #[cfg(windows)]
     if let Err(error) = computer_cua_runtime::shutdown_all().await {
         tracing::warn!(%error, "Native owned runtime 未确认关闭，保留隔离");

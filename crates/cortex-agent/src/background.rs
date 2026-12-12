@@ -25,12 +25,19 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// 一个会话最多同时记多少个后台任务。
 ///
 /// 8 个：足够 dev server + watch 测试 + 一两个长构建，又小到
 /// 「模型跑飞了」时能当场看出来（第 9 个会被拒，且拒绝里写着为什么）。
 pub const MAX_TASKS: usize = 8;
+
+/// 一个会话最多保留多少条**已经结束**的历史后台任务输出。
+///
+/// 每条最多攥着 64 KiB 输出缓冲；不做上限的话，长会话里跑几十次后台命令会
+/// 永久滞留数 MB 日志。超过时淘汰最早结束的那一批。
+pub const MAX_FINISHED_RETAINED: usize = 16;
 
 /// 每个任务最多留多少字节输出。
 ///
@@ -73,6 +80,8 @@ struct Task {
     truncated: bool,
     /// 杀它用。跑完之后置空。
     abort: Option<tokio::task::AbortHandle>,
+    /// 进入终态的时间，供按上限与 TTL 淘汰旧日志。
+    finished_at: Option<Instant>,
 }
 
 /// 一个会话的后台任务簿。克隆廉价（内部 `Arc`）。
@@ -108,8 +117,10 @@ impl Tasks {
                 output: String::new(),
                 truncated: false,
                 abort: Some(abort),
+                finished_at: None,
             },
         );
+        prune_excess_finished(&mut g);
         Ok(())
     }
 
@@ -139,7 +150,9 @@ impl Tasks {
         if let Some(t) = g.get_mut(id) {
             t.state = TaskState::Exited(code);
             t.abort = None;
+            t.finished_at = Some(Instant::now());
         }
+        prune_excess_finished(&mut g);
     }
 
     /// 停掉一个。
@@ -157,12 +170,67 @@ impl Tasks {
                     h.abort();
                 }
                 t.state = TaskState::Killed;
+                t.finished_at = Some(Instant::now());
+                prune_excess_finished(&mut g);
                 Ok(())
             }
             // 已经结束的不当错误：模型看到「跑完了」就知道不用再管，
             // 而一条报错会让它去想「是不是我记错了 id」
             _ => Ok(()),
         }
+    }
+
+    /// 停掉这本簿子里所有仍在运行的后台任务，返回被停掉的个数。
+    ///
+    /// 用于跨会话闲置回收或进程优雅退出，避免孤儿后台子进程滞留。
+    pub fn kill_all(&self) -> usize {
+        let Ok(mut g) = self.0.lock() else {
+            return 0;
+        };
+        let now = Instant::now();
+        let mut killed = 0;
+        for t in g.values_mut() {
+            if t.state == TaskState::Running {
+                if let Some(h) = t.abort.take() {
+                    h.abort();
+                }
+                t.state = TaskState::Killed;
+                t.finished_at = Some(now);
+                killed += 1;
+            }
+        }
+        if killed > 0 {
+            prune_excess_finished(&mut g);
+        }
+        killed
+    }
+
+    /// 淘汰已结束超过 `ttl` 的任务记录及其 64 KiB 输出缓冲，返回清理条数。
+    pub fn prune_finished_older_than(&self, now: Instant, ttl: Duration) -> usize {
+        let Ok(mut g) = self.0.lock() else {
+            return 0;
+        };
+        let before = g.len();
+        g.retain(|_, t| {
+            t.state == TaskState::Running
+                || t.finished_at
+                    .is_none_or(|at| now.saturating_duration_since(at) < ttl)
+        });
+        before - g.len()
+    }
+
+    /// 当前仍在运行的任务数。
+    #[must_use]
+    pub fn running_count(&self) -> usize {
+        self.0.lock().map_or(0, |g| {
+            g.values().filter(|t| t.state == TaskState::Running).count()
+        })
+    }
+
+    /// 簿子是否已经没有任何任务记录（含运行中与已结束）。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().map_or(true, |g| g.is_empty())
     }
 
     /// 看某一个。
@@ -199,6 +267,23 @@ impl Tasks {
             .collect();
         out.sort_by_key(|t| (t.state != TaskState::Running, t.id.clone()));
         out
+    }
+}
+
+/// 淘汰超出 [`MAX_FINISHED_RETAINED`] 的最早结束记录，保住运行中任务。
+fn prune_excess_finished(g: &mut BTreeMap<String, Task>) {
+    let mut finished: Vec<(String, Instant)> = g
+        .iter()
+        .filter(|(_, t)| t.state != TaskState::Running)
+        .map(|(id, t)| (id.clone(), t.finished_at.unwrap_or_else(Instant::now)))
+        .collect();
+    if finished.len() <= MAX_FINISHED_RETAINED {
+        return;
+    }
+    finished.sort_by_key(|(_, at)| *at);
+    let drop_n = finished.len() - MAX_FINISHED_RETAINED;
+    for (id, _) in finished.into_iter().take(drop_n) {
+        g.remove(&id);
     }
 }
 
@@ -288,5 +373,44 @@ mod tests {
             "一大段输出",
             "单看那一个时才给"
         );
+    }
+
+    #[tokio::test]
+    async fn 已结束任务受上限与ttl淘汰_运行中不受影响() {
+        let tasks = Tasks::default();
+        let live = tokio::spawn(std::future::pending::<()>());
+        tasks
+            .open("live", "dev-server", live.abort_handle())
+            .unwrap();
+
+        for i in 0..(MAX_FINISHED_RETAINED + 4) {
+            let h = tokio::spawn(async {}).abort_handle();
+            let id = format!("done-{i:02}");
+            tasks.open(&id, "echo", h).unwrap();
+            tasks.finish(&id, 0);
+        }
+
+        assert_eq!(tasks.running_count(), 1, "淘汰旧日志不能误伤仍在运行的任务");
+        let total_finished = tasks
+            .list()
+            .into_iter()
+            .filter(|t| t.state != TaskState::Running)
+            .count();
+        assert_eq!(
+            total_finished, MAX_FINISHED_RETAINED,
+            "已结束任务超过上限后应淘汰最早的记录以释放 64 KiB 缓冲"
+        );
+
+        let future = Instant::now() + Duration::from_secs(60);
+        let pruned = tasks.prune_finished_older_than(future, Duration::from_secs(30));
+        assert_eq!(
+            pruned, MAX_FINISHED_RETAINED,
+            "超过 TTL 的已结束记录应被清干净"
+        );
+        assert_eq!(tasks.running_count(), 1, "TTL 清理不能动运行中任务");
+
+        assert_eq!(tasks.kill_all(), 1, "kill_all 应停掉剩余运行中任务");
+        assert_eq!(tasks.running_count(), 0);
+        live.abort();
     }
 }

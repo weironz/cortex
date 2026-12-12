@@ -401,6 +401,7 @@ class _MessageComposerState extends ConsumerState<MessageComposer> {
                 if (sessionId != null)
                   PendingAttachmentTray(sessionId: sessionId),
                 if (blocked) const _BlindModelNotice(),
+                const PlanModeBanner(),
                 if (_mention != null)
                   _MentionList(
                     index: ref.watch(fileMentionProvider),

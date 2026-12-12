@@ -114,3 +114,96 @@ class PermissionModeChip extends ConsumerWidget {
     ref.read(permissionModeProvider.notifier).set(picked);
   }
 }
+
+/// 处于「只读规划（Plan）」模式时在输入框上方展示的轻量提示条。
+///
+/// 审阅完规划方案后，用户可以直接一键切回「逐条确认」或「自动改文件」，
+/// 不必每次再点开底部权限弹层；不提供一键切到「完全放行」（那一档必须走危险确认）。
+class PlanModeBanner extends ConsumerWidget {
+  const PlanModeBanner({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final mode = ref.watch(permissionModeProvider);
+    if (mode != PermissionMode.plan) return const SizedBox.shrink();
+
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final notifier = ref.read(permissionModeProvider.notifier);
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Container(
+        key: const ValueKey('plan_mode_banner'),
+        padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+        decoration: BoxDecoration(
+          color: scheme.primaryContainer.withValues(alpha: 0.45),
+          borderRadius: BorderRadius.circular(CortexTokens.radiusMd),
+          border: Border.all(
+            color: scheme.primary.withValues(alpha: 0.25),
+            width: 0.5,
+          ),
+        ),
+        child: Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          alignment: WrapAlignment.spaceBetween,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.edit_off_outlined,
+                  size: 15,
+                  color: scheme.primary,
+                ),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    '当前为只读规划模式：不会修改文件或执行命令',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: [
+                TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
+                    ),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: () => notifier.set(PermissionMode.ask),
+                  child: const Text('切回逐条确认'),
+                ),
+                FilledButton.tonal(
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
+                    ),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: () => notifier.set(PermissionMode.acceptEdits),
+                  child: const Text('切到自动改文件'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

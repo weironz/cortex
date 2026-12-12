@@ -197,6 +197,62 @@ void main() {
             '人三天后就忘了自己关过确认了',
       );
     });
+
+    testWidgets('只读规划模式下展示一键切回执行条，点击即刻切换并隐藏', (tester) async {
+      late ProviderContainer container;
+      await tester.pumpWidget(
+        _wrap(
+          Consumer(
+            builder: (ctx, ref, _) {
+              container = ProviderScope.containerOf(ctx);
+              return const Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [PlanModeBanner(), PermissionModeChip()],
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(
+        find.byKey(const ValueKey('plan_mode_banner')),
+        findsNothing,
+        reason: '非 Plan 模式下不应出现规划提示条',
+      );
+
+      container.read(permissionModeProvider.notifier).set(PermissionMode.plan);
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('plan_mode_banner')),
+        findsOneWidget,
+        reason: '切入 Plan 模式后应展示一键切回执行档位提示条',
+      );
+
+      await tester.tap(find.text('切到自动改文件'));
+      await tester.pumpAndSettle();
+      expect(
+        container.read(permissionModeProvider),
+        PermissionMode.acceptEdits,
+        reason: '点击「切到自动改文件」应直接切换档位',
+      );
+      expect(
+        find.byKey(const ValueKey('plan_mode_banner')),
+        findsNothing,
+        reason: '退出 Plan 模式后提示条应自动隐藏',
+      );
+
+      container.read(permissionModeProvider.notifier).set(PermissionMode.plan);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('切回逐条确认'));
+      await tester.pumpAndSettle();
+      expect(
+        container.read(permissionModeProvider),
+        PermissionMode.ask,
+        reason: '点击「切回逐条确认」应回到默认确认档',
+      );
+    });
   });
 
   group('设置页', () {

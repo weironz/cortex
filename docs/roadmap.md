@@ -26,8 +26,9 @@
 > - **`Remote::llm_stream` 首响应头超时**：给 `.send()` 增加默认 120s 上限（`CORTEX_LLM_HEADER_TIMEOUT_SECS`），拿到头后不限制 SSE 流本体，补齐本地 TCP 确定性单测。
 > - **上游依赖替换**：`sqlx` 升至 `0.9.1`、`libsqlite3-sys` 升至 `0.40.0`（SQLite 3.54.1），完整通过 Windows SHM 恢复回归，删除约 10.5 MB 的 `third_party/libsqlite3-sys/` vendored 补丁目录。
 > - **云端沙箱运行时升级重评定案**：明确选定 **Docker + gVisor（`runsc`，`systrap`）** 为唯一升级目标方向，否决归档 Cloud Hypervisor 路线（见 [cloud-sandbox-runtime-selection-2026-10-23.md](cloud-sandbox-runtime-selection-2026-10-23.md)）。
-> - **Plan 只读规划模式**：新增 `PermissionMode::Plan`（`plan`），`ApprovalPolicy::read_only()` + `Gate::Deny` + 工具目录自动裁减至 `Risk::Safe` + 系统提示词同步约束，打通 Rust / CLI / Flutter UI。
+> - **Plan 只读规划模式**：新增 `PermissionMode::Plan`（`plan`），`ApprovalPolicy::read_only()` + `Gate::Deny` + 工具目录自动裁减至 `Risk::Safe` + 系统提示词同步约束，打通 Rust / CLI / Flutter UI，并在 Plan 模式下提供输入框上方一键切回执行档位提示条（`PlanModeBanner`）。
 > - **跨设备「运行中会话」列表**：`cortex-agentd` 新增 `GET /runs`（并发扇出该账号活跃云端容器与反向隧道机器，`?local_only=1` 防递归），`cortex-local` 桌面端合并远端运行列表，Flutter `loadSessions` 自动同步至 `ChatState.unfinished`。
+> - **技术债收尾**：① 清空并移除 `cortex-agentd` 的历史过渡清单 `pending_cutover_routes()`，全部 7 条路由迁入 `protected_routes!` 走统一认证中间件；② 修复 `BackgroundBooks` 只增不删问题（单会话已结束任务上限 16、30 分钟日志 TTL、2 小时闲置运行任务自动回收、跨会话 8 会话 LRU 上限与退出前兜底回收）。
 > - **需求清理与归档**：正式删除「重新接通长期记忆（Cormex）」需求，并将 **LSP 代码导航**、**ASR 语音**、**移动端** 归档至 [roadmap-done.md](roadmap-done.md#决定不做--不排期--归档-2026-08-25) 明确不做清单。
 >
 > 2026-11-10 Computer Use 本次收尾按用户要求继续本机常规 CI/短冒烟，
@@ -517,26 +518,10 @@ profile、文档）—— 正是沙箱模块头里那句「`bash -c 'cat ~/.ssh/
 攒 2 行，数出来时 dev 库里 610 个用户有 604 个是 `probe-<ULID>`。
 已修（`31a17ce`）：测试自己收拾，只删自己这一轮插的 id。
 
-**② `BackgroundBooks` 只增不删** —— 见下。
+**② ~~`BackgroundBooks` 只增不删~~ —— 2026-12-13 已修复**
 
-**`BackgroundBooks` 只增不删。** 它是 `HashMap<session_id, Tasks>`，
-`for_session` 用 `entry().or_default()`，而**整个仓库没有任何地方删过条目**。
-
-每本最多攥着 8 个 `kill_on_drop(true)` 的子进程 —— 那个标志的意思是
-「簿子被丢掉时才收」，而簿子永远不会被丢掉。于是：
-
-- 在 20 条会话里各起过后台命令 → 最多 160 个子进程活到 agent 退出
-- 跑完的任务也各留一份 64K 输出缓冲
-
-`MAX_TASKS = 8` 那条注释说它能让「模型跑飞了当场看出来」—— 那句话在
-**单条会话内**成立，跨会话不成立。
-
-⚠️ **没有当场修**：修法要回答「一条会话什么时候算结束」，而 agent 侧
-今天没有这个信号；随手加一条超时回收，杀掉的可能是用户正跑着的
-dev server —— 那比泄漏更糟。要做的话得先有「会话关闭」这个事件，
-或者按「最后一次被访问」加一个足够长的窗口 + 明确告诉用户收掉了什么。
-
-严重性不高（要很多会话 × 用过 `background_run` 才够得着），但它是真的。
+- 单会话 `Tasks` 增加 `MAX_FINISHED_RETAINED = 16` 已结束记录上限与按 `finished_at` 的 TTL 清理，避免 64 KiB 输出缓冲无限堆积；
+- `BackgroundBooks` 记录每会话 `last_touched`，每次取用顺带做跨会话回收：全部结束后闲置 30 分钟释放整本簿子、运行中任务超过 2 小时无人访问自动中止并记日志、跨会话并发运行上限 `MAX_RUNNING_SESSIONS = 8` 按 LRU 淘汰最旧会话（保护当前活跃会话），且 `cortex-local` 正常退出前兜底调用 `kill_all_sessions()`。
 
 ### ~~还有一处同族的，没有当场修~~ —— **2026-12-13 已修复**
 
