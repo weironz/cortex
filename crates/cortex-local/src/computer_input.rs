@@ -525,6 +525,45 @@ impl InputSupervisor {
         Ok(RuntimeStartupGate { _guard: guard })
     }
 
+    /// 静默边界换代闸：在同一同步边界锁住输入发送通道，并核对不存在任何
+    /// 在途输入、未决 custody 或 Unknown 隔离。
+    ///
+    /// 为什么不直接递增 `generation`：
+    /// 仅凭内存数值或调用计数换代会绕开原 Job 排空与 Unknown 隔离检查。
+    /// 必须先持有本闸、完成旧原 Job 排空证明，再通过 [`QuietRotationGate::commit`]
+    /// 推进 generation；已有 Unknown 必须继续走用户两步恢复，绝不借换代解封。
+    #[cfg(windows)]
+    pub(crate) fn begin_quiet_rotation(self: &Arc<Self>) -> Result<QuietRotationGate, String> {
+        let barrier = Arc::clone(&self.sending)
+            .try_write_owned()
+            .map_err(|_| "仍有在途输入或启动临界区，禁止静默换代")?;
+        let (expected_generation, released) = {
+            let mut state = self.state.lock().map_err(|_| "输入监督器状态锁失效")?;
+            let released = self.apply_cancellation(&mut state);
+            if state.phase != Phase::Idle
+                || state.lease.is_some()
+                || state.operation.is_some()
+                || !state.custody_jobs.is_empty()
+                || state.quiescing
+                || state.drain_issued
+                || state.external_input
+            {
+                drop(state);
+                drop(released);
+                return Err(
+                    "存在未决输入 custody 或 Unknown 隔离，禁止静默换代；必须走用户两步恢复".into(),
+                );
+            }
+            (self.generation.load(Ordering::Acquire), released)
+        };
+        drop(released);
+        Ok(QuietRotationGate {
+            _barrier: barrier,
+            supervisor: Arc::clone(self),
+            expected_generation,
+        })
+    }
+
     #[cfg(windows)]
     fn remember_job(state: &mut State, job: &Arc<OwnedJob>) {
         if !state.known_jobs.iter().any(|known| {
@@ -925,6 +964,59 @@ impl Drop for QuiesceAttempt {
         {
             state.quiescing = false;
         }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) struct QuietRotationGate {
+    _barrier: OwnedRwLockWriteGuard<()>,
+    supervisor: Arc<InputSupervisor>,
+    expected_generation: u64,
+}
+
+#[cfg(windows)]
+impl QuietRotationGate {
+    /// 仅在旧原 Job 已实际确认排空后推进 runtime generation。
+    ///
+    /// 若调用方中途放弃（Drop），generation 保持不变，不会静默放行第二套 daemon。
+    pub(crate) fn commit(self, drained_jobs: &[Arc<OwnedJob>]) -> Result<u64, String> {
+        if drained_jobs.is_empty() || drained_jobs.iter().any(|job| !job.is_confirmed_drained()) {
+            return Err("缺少原 Job 的实例绑定排空证明，拒绝推进 generation".into());
+        }
+        let mut state = self
+            .supervisor
+            .state
+            .lock()
+            .map_err(|_| "输入监督器状态锁失效")?;
+        if state.phase != Phase::Idle
+            || state.lease.is_some()
+            || state.operation.is_some()
+            || !state.custody_jobs.is_empty()
+            || state.quiescing
+            || state.drain_issued
+            || state.external_input
+        {
+            return Err("静默换代提交期间输入状态不再空闲，拒绝推进 generation".into());
+        }
+        let next = self
+            .supervisor
+            .generation
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                if current == self.expected_generation {
+                    current.checked_add(1)
+                } else {
+                    None
+                }
+            })
+            .map_err(|_| "静默换代期间 generation 已变化或耗尽")?
+            + 1;
+        // 排空确认后清掉已退役的弱引用，避免长跑时 known_jobs 线性堆积。
+        state.known_jobs.retain(|known| {
+            known
+                .upgrade()
+                .is_some_and(|job| !job.is_confirmed_drained())
+        });
+        Ok(next)
     }
 }
 

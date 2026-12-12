@@ -303,13 +303,19 @@ mod real {
             operation_id: cortex_core::Id,
             tool: &str,
             args: &serde_json::Value,
+            shown_preview: &str,
             confirmation_token: &str,
         ) -> Result<(), String> {
             if !is_computer_tool(tool) {
                 return Ok(());
             }
-            self.dispatch_correlation
-                .record_approved(operation_id, tool, args, confirmation_token)
+            self.dispatch_correlation.record_approved(
+                operation_id,
+                tool,
+                args,
+                shown_preview,
+                confirmation_token,
+            )
         }
 
         pub(crate) async fn call_with_invocation(
@@ -1239,11 +1245,20 @@ mod real {
                 else {
                     return ToolResult::err("navigate 缺少 url");
                 };
+                let bound_preview_hash = match verify_dispatch_preview_binding(
+                    frame_id,
+                    raw_actions,
+                    approved_by_user,
+                ) {
+                    Ok(hash) => hash,
+                    Err(error) => return ToolResult::err(error),
+                };
                 let trace_approval = trace_approval_for(
                     ComputerActionClass::Navigate,
                     approved_by_user,
                     self.fixture_approval,
                     args,
+                    bound_preview_hash,
                 );
                 return self
                     .act_navigate(
@@ -1265,6 +1280,17 @@ mod real {
                 *latest = Some(observation);
                 return ToolResult::err("frame_id 不是最新一次 observation；旧 ref 不能复用");
             }
+            let bound_preview_hash = match verify_dispatch_preview_binding(
+                &observation.frame().id().to_string(),
+                raw_actions,
+                approved_by_user,
+            ) {
+                Ok(hash) => hash,
+                Err(error) => {
+                    *latest = Some(observation);
+                    return ToolResult::err(error);
+                }
+            };
             let actions = match parse_browser_actions(&mut observation, raw_actions) {
                 Ok(actions) => actions,
                 Err(error) => return ToolResult::err(error),
@@ -1284,8 +1310,13 @@ mod real {
             }
             let trace_action = trace_action_summary(&actions);
             let trace_verify_artifact = trace_verification_hash(raw_verification);
-            let trace_approval =
-                trace_approval_for(action_class, approved_by_user, self.fixture_approval, args);
+            let trace_approval = trace_approval_for(
+                action_class,
+                approved_by_user,
+                self.fixture_approval,
+                args,
+                bound_preview_hash,
+            );
             let now = crate::computer_cua::logical_now();
             let batch = match ActionBatch::new(
                 observation.frame().clone(),
@@ -1991,12 +2022,25 @@ mod real {
         }))
     }
 
+    fn current_cua_frame_generation() -> u64 {
+        #[cfg(windows)]
+        {
+            crate::computer_cua_runtime::frame_generation()
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
+    }
+
     struct CuaRuntime {
         perception_mode: PerceptionMode,
         driver: Arc<crate::computer_cua::CuaSidecarDriver>,
         write_gate: Arc<RunWriteGate>,
         windows: tokio::sync::Mutex<Vec<WindowRef>>,
         latest: tokio::sync::Mutex<Option<Observation>>,
+        /// 记录 `latest` 对应的 Cua 运行时 frame 代数；静默边界换代后旧 frame 立刻失效。
+        latest_frame_generation: std::sync::atomic::AtomicU64,
         leases: Arc<super::super::computer_lease::ComputerLeaseRegistry>,
         run_id: String,
         session_id: String,
@@ -2026,6 +2070,9 @@ mod real {
                 write_gate,
                 windows: tokio::sync::Mutex::new(Vec::new()),
                 latest: tokio::sync::Mutex::new(None),
+                latest_frame_generation: std::sync::atomic::AtomicU64::new(
+                    current_cua_frame_generation(),
+                ),
                 leases,
                 run_id,
                 session_id,
@@ -2217,6 +2264,10 @@ mod real {
                     }
                 };
             self.journal_observation(&observation);
+            self.latest_frame_generation.store(
+                current_cua_frame_generation(),
+                std::sync::atomic::Ordering::Release,
+            );
             *self.latest.lock().await = Some(observation);
             Ok(())
         }
@@ -2305,6 +2356,10 @@ mod real {
                 if passed || tokio::time::Instant::now() >= deadline {
                     self.journal_observation(&observation);
                 }
+                self.latest_frame_generation.store(
+                    current_cua_frame_generation(),
+                    std::sync::atomic::Ordering::Release,
+                );
                 *self.latest.lock().await = Some(observation);
                 if passed || tokio::time::Instant::now() >= deadline {
                     return rendered;
@@ -2365,10 +2420,31 @@ mod real {
             let mut observation = latest
                 .take()
                 .ok_or_else(|| "没有待授权的窗口观察；先调用 computer_observe".to_owned())?;
+            if self
+                .latest_frame_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                != current_cua_frame_generation()
+            {
+                return Err(
+                    "Cua 运行时已安全换代；旧截图和旧元素引用已作废，请重新调用 computer_observe"
+                        .to_owned(),
+                );
+            }
             if observation.frame().id().to_string() != frame_id {
                 *latest = Some(observation);
                 return Err("frame_id 不是最新一次观察；旧截图和旧元素引用不能继续使用".to_owned());
             }
+            let bound_preview_hash = match verify_dispatch_preview_binding(
+                &observation.frame().id().to_string(),
+                raw_actions,
+                approved_by_user,
+            ) {
+                Ok(hash) => hash,
+                Err(error) => {
+                    *latest = Some(observation);
+                    return Err(error);
+                }
+            };
 
             let actions = match parse_computer_actions_for_mode(
                 &mut observation,
@@ -2397,8 +2473,13 @@ mod real {
             }
             let trace_action = trace_action_summary(&actions);
             let trace_verify_artifact = trace_verification_hash(raw_verification);
-            let trace_approval =
-                trace_approval_for(action_class, approved_by_user, self.fixture_approval, args);
+            let trace_approval = trace_approval_for(
+                action_class,
+                approved_by_user,
+                self.fixture_approval,
+                args,
+                bound_preview_hash,
+            );
             let batch = match ActionBatch::new(
                 observation.frame().clone(),
                 observation.window().clone(),
@@ -2491,6 +2572,10 @@ mod real {
                         }
                         rendered.content = payload.to_string();
                     }
+                    self.latest_frame_generation.store(
+                        current_cua_frame_generation(),
+                        std::sync::atomic::Ordering::Release,
+                    );
                     *latest = Some(post_observation);
                     Ok(rendered)
                 }
@@ -2572,7 +2657,11 @@ mod real {
         async fn close(&self) -> bool {
             self.cancel();
             *self.latest.lock().await = None;
-            finish_cua_session(&self.driver).await
+            let closed = finish_cua_session(&self.driver).await;
+            if closed && !self.write_gate.is_blocked() {
+                self.driver.maybe_rotate_at_quiet_boundary().await;
+            }
+            closed
         }
 
         fn journal_failed_act(
@@ -3678,7 +3767,33 @@ mod real {
     fn trace_confirmation_preview_hash(
         args: &serde_json::Value,
     ) -> cortex_agent::computer_trace::ArtifactHash {
-        private_trace_fingerprint(b"confirmation", crate::confirm::preview_of(args).as_bytes())
+        let preview = crate::confirm::preview_of(args);
+        crate::computer_dispatch::trace_preview_hash(&preview)
+            .unwrap_or_else(|_| private_trace_fingerprint(b"confirmation", preview.as_bytes()))
+    }
+
+    /// 核对当前调用上下文 `CURRENT_DISPATCH` 中的确认预览绑定是否匹配实测
+    /// `observed_frame_id` 与实际 `raw_actions`。
+    ///
+    /// 生产 `call_with_invocation` 路径总在 `CURRENT_DISPATCH` 作用域内执行，
+    /// 任何 frame/action/preview 漂移都会在进入 Gateway 前被直接拒绝。
+    fn verify_dispatch_preview_binding(
+        observed_frame_id: &str,
+        raw_actions: &[serde_json::Value],
+        approved_by_user: bool,
+    ) -> Result<Option<cortex_agent::computer_trace::ArtifactHash>, String> {
+        match crate::computer_dispatch::CURRENT_DISPATCH.try_with(|binding| {
+            binding.verify_computer_action_binding(observed_frame_id, raw_actions)
+        }) {
+            Ok(result) => {
+                let bound = result?;
+                if approved_by_user && bound.is_none() {
+                    return Err("缺少真实用户确认的预览绑定；已拒绝派发".to_owned());
+                }
+                Ok(bound)
+            }
+            Err(_) => Ok(None),
+        }
     }
 
     fn private_trace_fingerprint(
@@ -3705,6 +3820,7 @@ mod real {
         approved_by_user: bool,
         fixture_approval: bool,
         args: &serde_json::Value,
+        bound_preview_hash: Option<cortex_agent::computer_trace::ArtifactHash>,
     ) -> TraceApproval {
         use cortex_agent::computer_trace as trace;
 
@@ -3719,7 +3835,9 @@ mod real {
             };
             return TraceApproval {
                 decision,
-                preview_hash: Some(trace_confirmation_preview_hash(args)),
+                preview_hash: Some(
+                    bound_preview_hash.unwrap_or_else(|| trace_confirmation_preview_hash(args)),
+                ),
             };
         }
         if fixture_approval {
@@ -4247,6 +4365,9 @@ mod real {
                 write_gate: Arc::clone(&computer.write_gate),
                 windows: tokio::sync::Mutex::new(Vec::new()),
                 latest: tokio::sync::Mutex::new(None),
+                latest_frame_generation: std::sync::atomic::AtomicU64::new(
+                    current_cua_frame_generation(),
+                ),
                 leases: Arc::clone(&computer.leases),
                 run_id: computer.run_id.clone(),
                 session_id: "test".into(),
@@ -4340,6 +4461,9 @@ mod real {
                 write_gate: Arc::clone(&computer.write_gate),
                 windows: tokio::sync::Mutex::new(Vec::new()),
                 latest: tokio::sync::Mutex::new(None),
+                latest_frame_generation: std::sync::atomic::AtomicU64::new(
+                    current_cua_frame_generation(),
+                ),
                 leases: Arc::clone(&computer.leases),
                 run_id: computer.run_id.clone(),
                 session_id: "test".into(),
@@ -4471,6 +4595,9 @@ mod real {
                     write_gate: Arc::clone(&computer.write_gate),
                     windows: tokio::sync::Mutex::new(Vec::new()),
                     latest: tokio::sync::Mutex::new(None),
+                    latest_frame_generation: std::sync::atomic::AtomicU64::new(
+                        current_cua_frame_generation(),
+                    ),
                     leases: Arc::clone(&computer.leases),
                     run_id: computer.run_id.clone(),
                     session_id: "session".into(),
@@ -4602,6 +4729,9 @@ mod real {
                     write_gate: Arc::clone(&computer.write_gate),
                     windows: tokio::sync::Mutex::new(Vec::new()),
                     latest: tokio::sync::Mutex::new(None),
+                    latest_frame_generation: std::sync::atomic::AtomicU64::new(
+                        current_cua_frame_generation(),
+                    ),
                     leases: Arc::clone(&computer.leases),
                     run_id: computer.run_id.clone(),
                     session_id: "session-test".into(),
@@ -5003,9 +5133,11 @@ mod real {
                 "actions": [{"type": "type_text", "text": "PRIVATE-INPUT-123"}],
                 "verify": {"kind": "element_present", "role": "button", "label": "Continue"}
             });
-            let commit = trace_approval_for(ComputerActionClass::Commit, true, false, &args);
-            let transmit = trace_approval_for(ComputerActionClass::Transmit, true, false, &args);
-            let navigate = trace_approval_for(ComputerActionClass::Navigate, true, false, &args);
+            let commit = trace_approval_for(ComputerActionClass::Commit, true, false, &args, None);
+            let transmit =
+                trace_approval_for(ComputerActionClass::Transmit, true, false, &args, None);
+            let navigate =
+                trace_approval_for(ComputerActionClass::Navigate, true, false, &args, None);
             assert_eq!(
                 commit.decision,
                 cortex_agent::computer_trace::TracePolicyDecision::ConfirmOnce
@@ -5025,13 +5157,55 @@ mod real {
                 cortex_agent::computer_trace::TracePolicyDecision::ConfirmEveryTime,
                 "浏览器单条导航经顶层确认时也必须把真实批准写进 trace"
             );
-            let fixture = trace_approval_for(ComputerActionClass::Commit, false, true, &args);
+            let fixture = trace_approval_for(ComputerActionClass::Commit, false, true, &args, None);
             assert_eq!(
                 fixture.decision,
                 cortex_agent::computer_trace::TracePolicyDecision::Allow,
                 "fixture 预置放行不能伪造成用户确认"
             );
             assert!(fixture.preview_hash.is_none());
+        }
+
+        #[tokio::test]
+        async fn dispatch_preview_binding_verifies_frame_and_actions_in_scope() {
+            let args = serde_json::json!({
+                "frame_id": "frame-bound",
+                "actions": [{"type": "click", "ref": "e1"}],
+                "verify": {"kind": "element_present", "role": "button", "label": "OK"}
+            });
+            let preview = crate::confirm::preview_of(&args);
+            let correlation = crate::computer_dispatch::DispatchCorrelation::default();
+            let op_id = cortex_core::Id::new();
+            let token = "test-confirmation-token-with-enough-length-32b";
+            correlation
+                .record_approved(op_id, "computer_act", &args, &preview, token)
+                .expect("合法写动作审批登记必须通过");
+            let binding = correlation
+                .bind_parts(op_id, true, "computer_act", &args)
+                .expect("同参数同预览必须成功绑定");
+            let actions = args["actions"].as_array().expect("actions 数组");
+            crate::computer_dispatch::CURRENT_DISPATCH
+                .scope(binding, async {
+                    let hash = verify_dispatch_preview_binding("frame-bound", actions, true)
+                        .expect("匹配 frame_id 与 actions 必须通过")
+                        .expect("必须拿到审批阶段签出的预览指纹");
+                    assert_eq!(
+                        hash,
+                        trace_confirmation_preview_hash(&args),
+                        "派发拿到的预览指纹必须与 trace_confirmation_preview_hash 一致"
+                    );
+                    assert!(
+                        verify_dispatch_preview_binding("frame-stale", actions, true).is_err(),
+                        "frame_id 漂移时必须在派发前拒绝"
+                    );
+                    let other_actions = vec![serde_json::json!({"type": "click", "ref": "e2"})];
+                    assert!(
+                        verify_dispatch_preview_binding("frame-bound", &other_actions, true)
+                            .is_err(),
+                        "actions 漂移时必须在派发前拒绝"
+                    );
+                })
+                .await;
         }
 
         #[cfg(windows)]
@@ -6045,6 +6219,7 @@ mod stub {
             _operation_id: cortex_core::Id,
             _tool: &str,
             _args: &serde_json::Value,
+            _shown_preview: &str,
             _confirmation_token: &str,
         ) -> Result<(), String> {
             Ok(())

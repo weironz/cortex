@@ -81,6 +81,7 @@ impl Host {
 #[async_trait::async_trait]
 impl ToolHost for Host {
     async fn confirm(&self, request: &ConfirmRequest<'_>) -> Approval {
+        let preview = crate::confirm::preview_of(request.arguments);
         let pending = self
             .registry
             .open_scoped(
@@ -88,7 +89,7 @@ impl ToolHost for Host {
                     session_id: "ledger-fixture-session".into(),
                     tool: request.tool.into(),
                     risk: request.risk.as_wire(),
-                    preview: "synthetic Enter".into(),
+                    preview: preview.clone(),
                     scope: None,
                     diff: None,
                 },
@@ -108,6 +109,7 @@ impl ToolHost for Host {
                     *request.operation_id,
                     request.tool,
                     request.arguments,
+                    &preview,
                     &token,
                 )
                 .unwrap();

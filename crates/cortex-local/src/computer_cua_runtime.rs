@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,14 @@ use crate::computer_owned_job::OwnedJob;
 
 const STARTUP_BUDGET: Duration = Duration::from_secs(4);
 const PROBE_BUDGET: Duration = Duration::from_millis(500);
+/// 默认连续完成多少次托管调用后，在下一个静默边界安全换代 Cua daemon。
+///
+/// 上游 0.38.0（乃至 0.73.7）的 Windows UIA 路径存在缓慢的 COM 内存正趋势。
+/// 在保留官方签名 0.38.0 pin 的前提下，按静默边界排空原 Job 并切到新 generation，
+/// 既能把长跑内存封顶，也不按内存数值强杀在途 PID。
+const DEFAULT_ROTATE_AFTER_CALLS: u64 = 256;
+const ROTATE_AFTER_CALLS_ENV: &str = "CORTEX_CUA_ROTATE_AFTER_CALLS";
+const QUIET_DRAIN_BUDGET: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct Key {
@@ -74,6 +82,8 @@ enum Phase {
     Idle,
     Starting,
     Ready,
+    /// 静默边界换代期间密封新调用准入，等待在途调用自然结束。
+    Draining,
     Failed,
     Closed,
 }
@@ -95,6 +105,9 @@ struct State {
 struct Runtime {
     key: Key,
     state: Mutex<State>,
+    /// 读写屏障：每次托管 RPC 持读锁，静默换代持写锁以证明在途调用全部离开。
+    calls: Arc<tokio::sync::RwLock<()>>,
+    completed_calls: AtomicU64,
 }
 
 impl Runtime {
@@ -109,6 +122,8 @@ impl Runtime {
                 drained: false,
                 last_valid: None,
             }),
+            calls: Arc::new(tokio::sync::RwLock::new(())),
+            completed_calls: AtomicU64::new(0),
         }
     }
 
@@ -149,6 +164,9 @@ impl Runtime {
                             .is_ok();
                         if drained && let Ok(mut state) = owner.state.lock() {
                             state.drained = true;
+                            let released = state.resources.take();
+                            drop(state);
+                            drop(released);
                         }
                     }
                 }
@@ -302,6 +320,7 @@ impl Runtime {
                 .phase
             {
                 Phase::Ready => {}
+                Phase::Draining => continue,
                 Phase::Closed => return Ok(()),
                 _ => return Err(io::Error::other("daemon状态失败，必须清理原Job")),
             }
@@ -327,13 +346,24 @@ impl Runtime {
     }
 
     fn quiesce(&self) -> io::Result<()> {
+        self.quiesce_with_proof().map(|_| ())
+    }
+
+    fn quiesce_with_proof(&self) -> io::Result<Arc<OwnedJob>> {
         let job = {
             let mut state = self
                 .state
                 .lock()
                 .map_err(|_| io::Error::other("托管状态锁不可用"))?;
             if state.drained {
-                return Ok(());
+                let job = state
+                    .job
+                    .clone()
+                    .ok_or_else(|| io::Error::other("没有原 Job custody，不能声称已排空"))?;
+                let released = state.resources.take();
+                drop(state);
+                drop(released);
+                return Ok(job);
             }
             state.phase = Phase::Closed;
             state
@@ -346,17 +376,39 @@ impl Runtime {
             let proof = job.terminate_and_drain(Duration::from_secs(3))?;
             job.accept_drained(proof)?;
         }
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| io::Error::other("托管关闭状态不可用"))?;
-        state.drained = true;
-        Ok(())
+        let released = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| io::Error::other("托管关闭状态不可用"))?;
+            state.drained = true;
+            // 原 Job 已确认排空，释放 Child 与 driver/manifest 文件句柄，避免句柄泄漏。
+            if let Some(resources) = state.resources.as_mut() {
+                let _ = resources.child.try_wait();
+            }
+            state.resources.take()
+        };
+        drop(released);
+        Ok(job)
     }
 }
 
 static RUNTIMES: OnceLock<Mutex<HashMap<Key, Arc<Runtime>>>> = OnceLock::new();
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+/// 静默边界换代递增的 frame 代数，用于让所有仍握着旧 frame/ref 的 CuaRuntime 立即失效。
+static FRAME_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn frame_generation() -> u64 {
+    FRAME_GENERATION.load(Ordering::Acquire)
+}
+
+fn rotate_call_threshold() -> u64 {
+    std::env::var(ROTATE_AFTER_CALLS_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_ROTATE_AFTER_CALLS)
+}
+
 fn runtime(config: &CuaSidecarConfig) -> io::Result<Arc<Runtime>> {
     let key = Key::from_config(config)?;
     lookup(
@@ -364,6 +416,28 @@ fn runtime(config: &CuaSidecarConfig) -> io::Result<Arc<Runtime>> {
         &SHUTTING_DOWN,
         key,
     )
+}
+
+fn find_runtime(config: &CuaSidecarConfig) -> io::Result<Option<(Key, Arc<Runtime>)>> {
+    let key = Key::from_config(config)?;
+    let Some(registry) = RUNTIMES.get() else {
+        return Ok(None);
+    };
+    let registry = registry
+        .lock()
+        .map_err(|_| io::Error::other("托管 registry 不可用"))?;
+    Ok(registry.get(&key).cloned().map(|owner| (key, owner)))
+}
+
+fn remove_runtime(key: &Key, owner: &Arc<Runtime>) {
+    if let Some(registry) = RUNTIMES.get()
+        && let Ok(mut map) = registry.lock()
+        && map
+            .get(key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, owner))
+    {
+        map.remove(key);
+    }
 }
 
 fn lookup(
@@ -402,6 +476,10 @@ pub(crate) async fn call<G: Send>(
     before_write: impl FnOnce() -> io::Result<G> + Send,
 ) -> io::Result<serde_json::Value> {
     let owner = runtime(config)?;
+    // 持读锁覆盖整次 RPC，使静默边界换代可确定性等待在途调用离开后再排空原 Job。
+    let _inflight = Arc::clone(&owner.calls)
+        .try_read_owned()
+        .map_err(|_| io::Error::other("自有 daemon 正在静默换代，拒绝新调用"))?;
     let job = owner.admission()?;
     let request = crate::computer_cua_transport::call_request(tool, args);
     let result = crate::computer_cua_transport::send(&owner.key.socket, &job, request, || {
@@ -412,7 +490,121 @@ pub(crate) async fn call<G: Send>(
         before_write()
     })
     .await?;
+    owner.completed_calls.fetch_add(1, Ordering::Relaxed);
     crate::computer_cua_transport::tool_result(result)
+}
+
+/// 在静默边界安全换代当前托管 Cua daemon。
+///
+/// 顺序不可颠倒（见 `docs/computer-use/36-cua-c3-four-hour-audit-2026-11-10.md`）：
+/// 1. 密封新调用准入（`Phase::Draining`）；
+/// 2. 等待既有调用自然离开（`owner.calls` 写锁）；
+/// 3. 在同一同步边界核对 `InputSupervisor` 无在途输入/未决 custody/Unknown 隔离；
+/// 4. 废弃旧 frame/ref（递增 `FRAME_GENERATION` + 回调）；
+/// 5. 取得原 Job 的实例绑定排空证明、释放句柄并从 `RUNTIMES` 移除退役条目；
+/// 6. 仅在排空确认后推进 `generation`，放行新 generation。
+pub(crate) async fn rotate_at_quiet_boundary<F>(
+    config: &CuaSidecarConfig,
+    drain_timeout: Duration,
+    invalidate_frames: F,
+) -> Result<u64, String>
+where
+    F: FnOnce() + Send,
+{
+    if SHUTTING_DOWN.load(Ordering::Acquire) {
+        return Err("agent 正在关闭，禁止静默换代".into());
+    }
+    let Some((key, owner)) = find_runtime(config).map_err(|error| error.to_string())? else {
+        return Err("当前没有可换代的托管 Cua daemon".into());
+    };
+    let gate = rotate_owner_with_gate(
+        &owner,
+        drain_timeout,
+        crate::computer_ledger::begin_quiet_runtime_rotation,
+        invalidate_frames,
+    )
+    .await?;
+    remove_runtime(&key, &owner);
+    Ok(gate)
+}
+
+/// 轮次干净收尾后的静默换代触发口：只有累计调用达到阈值时才尝试换代，
+/// 遇到在途调用、Unknown 隔离或未就绪状态时安全跳过，不影响当前轮次收尾。
+pub(crate) async fn maybe_rotate_at_quiet_boundary(
+    config: &CuaSidecarConfig,
+) -> Result<Option<u64>, String> {
+    let threshold = rotate_call_threshold();
+    if threshold == 0 || SHUTTING_DOWN.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let Some((_, owner)) = find_runtime(config).map_err(|error| error.to_string())? else {
+        return Ok(None);
+    };
+    if owner.completed_calls.load(Ordering::Acquire) < threshold {
+        return Ok(None);
+    }
+    rotate_at_quiet_boundary(config, QUIET_DRAIN_BUDGET, || {})
+        .await
+        .map(Some)
+}
+
+async fn rotate_owner_with_gate<G, F>(
+    owner: &Arc<Runtime>,
+    drain_timeout: Duration,
+    acquire_input_gate: G,
+    invalidate_frames: F,
+) -> Result<u64, String>
+where
+    G: FnOnce() -> Result<crate::computer_input::QuietRotationGate, String>,
+    F: FnOnce() + Send,
+{
+    {
+        let mut state = owner
+            .state
+            .lock()
+            .map_err(|_| "托管状态锁不可用".to_owned())?;
+        if state.phase != Phase::Ready {
+            return Err("托管 daemon 不在 Ready 状态，不能执行静默换代".into());
+        }
+        state.phase = Phase::Draining;
+    }
+
+    let restore_if_draining = |owner: &Runtime| {
+        if let Ok(mut state) = owner.state.lock()
+            && state.phase == Phase::Draining
+        {
+            state.phase = Phase::Ready;
+        }
+    };
+
+    let _inflight_barrier =
+        match tokio::time::timeout(drain_timeout, Arc::clone(&owner.calls).write_owned()).await {
+            Ok(guard) => guard,
+            Err(_) => {
+                restore_if_draining(owner);
+                return Err("既有托管调用未在静默预算内结束，放弃本次换代".into());
+            }
+        };
+
+    let input_gate = match acquire_input_gate() {
+        Ok(gate) => gate,
+        Err(error) => {
+            restore_if_draining(owner);
+            return Err(error);
+        }
+    };
+
+    // 通过所有前置边界检查后，立即作废旧 frame/ref，再排空原 Job。
+    FRAME_GENERATION.fetch_add(1, Ordering::AcqRel);
+    invalidate_frames();
+
+    let quiesce_owner = Arc::clone(owner);
+    let drained_job = tokio::task::spawn_blocking(move || quiesce_owner.quiesce_with_proof())
+        .await
+        .map_err(|_| "静默换代排空任务异常中止".to_owned())?
+        .map_err(|error| format!("原 Job 排空失败，保留封印且不推进 generation：{error}"))?;
+
+    input_gate.commit(&[drained_job])
 }
 
 /// 仅原 Job 的可验证关闭；这不是 Ledger 恢复授权，Unknown 不因此解封。
@@ -697,5 +889,228 @@ mod tests {
 
             assert!(owner.admission().is_err(), "旧状态不能晚派发");
         }
+    }
+
+    #[tokio::test]
+    async fn quiet_rotation_seals_drains_invalidates_frames_and_advances_generation() {
+        let owner = Arc::new(Runtime::new(key(r"\\.\pipe\quiet-rotate-ok".into())));
+        let job = Arc::new(OwnedJob::new().expect("创建真实空 Job"));
+        {
+            let mut state = owner.state.lock().expect("测试锁");
+            state.phase = Phase::Ready;
+            state.job = Some(Arc::clone(&job));
+            state.last_valid = Some(Instant::now());
+        }
+        let supervisor = crate::computer_input::InputSupervisor::new();
+        assert_eq!(supervisor.generation(), 0, "初始 generation 必须为 0");
+        let before_frame_gen = frame_generation();
+        let invalidated = Arc::new(AtomicBool::new(false));
+        let invalidated_flag = Arc::clone(&invalidated);
+
+        let next_gen = rotate_owner_with_gate(
+            &owner,
+            Duration::from_secs(1),
+            || supervisor.begin_quiet_rotation(),
+            move || invalidated_flag.store(true, Ordering::Release),
+        )
+        .await
+        .expect("空闲边界下的静默换代必须成功");
+
+        assert_eq!(next_gen, 1, "排空原 Job 后 generation 必须递增到 1");
+        assert_eq!(
+            supervisor.generation(),
+            1,
+            "InputSupervisor generation 必须同步更新"
+        );
+        assert!(
+            frame_generation() > before_frame_gen,
+            "静默换代必须递增全局 FRAME_GENERATION 以作废旧 frame/ref"
+        );
+        assert!(
+            invalidated.load(Ordering::Acquire),
+            "静默换代必须触发调用方 frame 作废回调"
+        );
+        assert!(
+            job.is_confirmed_drained(),
+            "原 Job 必须持有实例绑定排空证明"
+        );
+        let state = owner.state.lock().expect("测试锁");
+        assert_eq!(state.phase, Phase::Closed, "退役 runtime 必须保持 Closed");
+        assert!(state.drained, "退役 runtime 必须标记 drained");
+        assert!(state.resources.is_none(), "排空后必须释放资源句柄");
+    }
+
+    #[tokio::test]
+    async fn quiet_rotation_rejects_and_restores_ready_when_inflight_call_does_not_drain() {
+        let owner = Arc::new(Runtime::new(key(r"\\.\pipe\quiet-rotate-busy".into())));
+        let job = Arc::new(OwnedJob::new().expect("创建真实空 Job"));
+        {
+            let mut state = owner.state.lock().expect("测试锁");
+            state.phase = Phase::Ready;
+            state.job = Some(Arc::clone(&job));
+            state.last_valid = Some(Instant::now());
+        }
+        let supervisor = crate::computer_input::InputSupervisor::new();
+        let inflight = Arc::clone(&owner.calls).read_owned().await;
+        let invalidated = Arc::new(AtomicBool::new(false));
+        let invalidated_flag = Arc::clone(&invalidated);
+
+        let err = rotate_owner_with_gate(
+            &owner,
+            Duration::from_millis(50),
+            || supervisor.begin_quiet_rotation(),
+            move || invalidated_flag.store(true, Ordering::Release),
+        )
+        .await
+        .expect_err("存在未结束在途调用时必须拒绝换代");
+        assert!(
+            err.contains("静默预算"),
+            "拒绝原因必须明确指出在途调用未在静默预算内结束：{err}"
+        );
+        drop(inflight);
+        assert_eq!(supervisor.generation(), 0, "失败换代不得推进 generation");
+        assert!(
+            !invalidated.load(Ordering::Acquire),
+            "未过静默屏障前不得提前作废 frame"
+        );
+        assert!(!job.is_confirmed_drained(), "不得按超时强杀在途原 Job");
+        assert_eq!(
+            owner.state.lock().expect("测试锁").phase,
+            Phase::Ready,
+            "放弃本次换代后应恢复 Ready"
+        );
+    }
+
+    #[tokio::test]
+    async fn quiet_rotation_rejects_when_input_supervisor_has_unresolved_unknown_custody() {
+        use computer_dispatch_ledger::{
+            ActionDigest, ApprovalId, InputEpoch, Intent, OperationId, ResourceDigest,
+            SubjectNamespace,
+        };
+        let owner = Arc::new(Runtime::new(key(r"\\.\pipe\quiet-rotate-unknown".into())));
+        let job = Arc::new(OwnedJob::new().expect("创建真实空 Job"));
+        {
+            let mut state = owner.state.lock().expect("测试锁");
+            state.phase = Phase::Ready;
+            state.job = Some(Arc::clone(&job));
+            state.last_valid = Some(Instant::now());
+        }
+        let (_tmp, lease) = crate::computer_ledger::input_lease_fixture();
+        let supervisor = crate::computer_input::InputSupervisor::new();
+        let epoch = InputEpoch::from_u64(1).expect("合法 epoch");
+        let ticket = supervisor
+            .reserve(epoch, Arc::new(lease))
+            .expect("预约输入租约");
+        let operation = crate::computer_input::InputOperation {
+            window_recovery: None,
+            subject: crate::computer_principal::PrincipalNamespace::from_verified(
+                "quiet-rotate-test",
+                "user",
+            )
+            .expect("主体"),
+            operation: [9; 16],
+            intent: Intent::new(
+                SubjectNamespace::from_verified_digest([1; 32]),
+                OperationId::from_bytes([1; 16]),
+                ApprovalId::from_bytes([2; 16]),
+                ResourceDigest::from_bytes([3; 32]),
+                ActionDigest::from_bytes([4; 32]),
+            ),
+            pending: vec![7; 32],
+        };
+        supervisor
+            .persisting(&ticket, operation, None)
+            .expect("进入 persisting");
+        supervisor.prepared(&ticket).expect("进入 prepared");
+        // 模拟派发后失联 / Unknown：释放 ticket 使监督器收敛到 Quarantined。
+        drop(ticket);
+        assert!(
+            supervisor.has_unresolved_custody(),
+            "测试前置：监督器必须处于未决 Unknown 隔离"
+        );
+
+        let invalidated = Arc::new(AtomicBool::new(false));
+        let invalidated_flag = Arc::clone(&invalidated);
+        let err = rotate_owner_with_gate(
+            &owner,
+            Duration::from_secs(1),
+            || supervisor.begin_quiet_rotation(),
+            move || invalidated_flag.store(true, Ordering::Release),
+        )
+        .await
+        .expect_err("存在未决 Unknown 隔离时必须拒绝静默换代");
+        assert!(
+            err.contains("Unknown"),
+            "错误必须明确要求走用户两步恢复：{err}"
+        );
+        assert!(
+            supervisor.has_unresolved_custody(),
+            "静默换代失败后必须继续保留 Unknown 隔离，不能解封"
+        );
+        assert_eq!(
+            supervisor.generation(),
+            0,
+            "存在 Unknown 时不得推进 generation"
+        );
+        assert!(
+            !invalidated.load(Ordering::Acquire),
+            "被 Unknown 拦截时不得作废 frame"
+        );
+        assert!(
+            !job.is_confirmed_drained(),
+            "不得借静默换代绕过恢复去杀原 Job"
+        );
+    }
+
+    #[tokio::test]
+    async fn quiet_rotation_does_not_advance_generation_if_job_drain_fails() {
+        let owner = Arc::new(Runtime::new(key(r"\\.\pipe\quiet-rotate-nojob".into())));
+        {
+            let mut state = owner.state.lock().expect("测试锁");
+            state.phase = Phase::Ready;
+            state.job = None;
+            state.last_valid = Some(Instant::now());
+        }
+        let supervisor = crate::computer_input::InputSupervisor::new();
+        let err = rotate_owner_with_gate(
+            &owner,
+            Duration::from_secs(1),
+            || supervisor.begin_quiet_rotation(),
+            || {},
+        )
+        .await
+        .expect_err("缺少原 Job 排空证明时必须失败");
+        assert!(
+            err.contains("排空失败"),
+            "错误信息应说明原 Job 排空失败：{err}"
+        );
+        assert_eq!(
+            supervisor.generation(),
+            0,
+            "排空证明缺失时绝不能推进 generation"
+        );
+        assert_eq!(
+            owner.state.lock().expect("测试锁").phase,
+            Phase::Closed,
+            "进入排空后失败的旧 runtime 必须保持封印"
+        );
+    }
+
+    #[test]
+    fn quiet_rotation_commit_rejects_unconfirmed_open_job() {
+        let supervisor = crate::computer_input::InputSupervisor::new();
+        let open_job = Arc::new(OwnedJob::new().expect("创建未排空 Job"));
+        let gate = supervisor
+            .begin_quiet_rotation()
+            .expect("空闲状态应可拿到静默换代闸");
+        assert!(
+            gate.commit(&[open_job]).is_err(),
+            "未取得排空证明的 open Job 不能提交 generation 推进"
+        );
+        assert_eq!(
+            supervisor.generation(),
+            0,
+            "提交失败后 generation 必须保持 0"
+        );
     }
 }

@@ -220,7 +220,7 @@ P95 目标：
 - [ ] 浏览器“最终复核后、click 前替换 listener”和闭包捕获值已可证明；
 - [x] Windows 常见敏感字段有 UIA `IsPassword`、Unknown fail-closed 和 handoff 测试；
 - [ ] 自绘控件/第三方 UIA provider 错报 `false` 的残余漏判已消险；
-- [ ] confirmation preview 与实际 action/frame 绑定，并有预览长度上限；
+- [x] confirmation preview 与实际 action/frame 绑定，并有预览长度上限；
 - [x] 长 URL/参数在进入确认和驱动前有长度上限；
 - [x] cancel/watchdog 有真机失败路径测试；
 - [x] trace 默认不保存密钥、全文输入和原始截图；

@@ -774,7 +774,7 @@ impl ToolHost for LocalHost {
             token: pending.token().to_string(),
             tool: req.tool.to_string(),
             risk: risk.to_string(),
-            preview,
+            preview: preview.clone(),
             timeout_secs: self.confirms.timeout().as_secs(),
             scope,
             // 与 PendingMeta 那份同源：实时确认走这条 SSE 事件，
@@ -803,6 +803,7 @@ impl ToolHost for LocalHost {
                 *req.operation_id,
                 req.tool,
                 req.arguments,
+                &preview,
                 &confirmation_token,
             )
         {

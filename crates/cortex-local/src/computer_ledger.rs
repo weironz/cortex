@@ -307,6 +307,12 @@ pub(crate) fn starting_input_job(
 ) -> Result<crate::computer_input::RuntimeStartupGate, String> {
     input_supervisor(&readiness_source())?.starting_job(job)
 }
+
+#[cfg(windows)]
+pub(crate) fn begin_quiet_runtime_rotation()
+-> Result<crate::computer_input::QuietRotationGate, String> {
+    input_supervisor(&readiness_source())?.begin_quiet_rotation()
+}
 #[cfg(test)]
 static TEST_STORES: OnceLock<Mutex<std::collections::HashMap<PathBuf, Weak<Mailbox>>>> =
     OnceLock::new();

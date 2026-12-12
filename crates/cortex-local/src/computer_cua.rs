@@ -930,6 +930,21 @@ mod platform {
             self.end_session_locked().await
         }
 
+        /// 在轮次正常收尾、且本驱动无在途或未决输入时，按阈值尝试在静默边界安全换代。
+        pub(crate) async fn maybe_rotate_at_quiet_boundary(&self) {
+            if !self.config.agent_owned()
+                || !self.config.actions_enabled()
+                || self.may_have_inflight_input()
+            {
+                return;
+            }
+            if let Err(error) =
+                crate::computer_cua_runtime::maybe_rotate_at_quiet_boundary(&self.config).await
+            {
+                tracing::debug!(%error, "跳过本轮结束后的 Cua 静默换代");
+            }
+        }
+
         /// 网关超时会直接丢弃驱动 future，写动作内部的清理分支可能来不及运行。
         /// 先封锁本 run，再取得已经释放的锁清理；动作是否送达必须保持未知。
         pub async fn abort_after_action_deadline(&self, dispatched: bool) -> DriverError {
@@ -7241,6 +7256,9 @@ mod unsupported {
         }
 
         pub fn cancel(&self) {}
+
+        #[cfg(target_os = "macos")]
+        pub(crate) async fn maybe_rotate_at_quiet_boundary(&self) {}
 
         #[cfg(any(target_os = "macos", test))]
         pub(crate) fn dispatch_epoch(&self) -> u64 {
