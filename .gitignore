@@ -94,3 +94,6 @@ app/.idea/
 
 # 测试生成的机器 authority、账本与锁文件，含私有密钥材料，不能进入版本库。
 /tmp/
+
+# Windows Computer Use 本地 E2E / 压测运行产物（含本机主机名、路径、PID 等环境信息，不入库）
+tests/fixtures/computer-use-windows/results/
